@@ -222,6 +222,7 @@ fun TasksTab(vm: Seimei) {
         val shown = b ?: full
         val list = rememberLazyListState()
         val nowBoard = remember(shown) { now(shown) }
+        val nextIds = remember(shown) { shown.nexts }
         LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp)) {
             item(key = "view") {
@@ -261,8 +262,8 @@ fun TasksTab(vm: Seimei) {
                         textAlign = TextAlign.Center,
                     )
                 }
-            } else if (view == "now") nowItems(vm, nowBoard, moreMine) { moreMine = true }
-            else allItems(vm, shown, doneShown, pausedShown, effectiveProject,
+            } else if (view == "now") nowItems(vm, full, nowBoard, moreMine) { moreMine = true }
+            else allItems(vm, shown, nextIds, doneShown, pausedShown, effectiveProject,
                 fold = { doneShown = if (it in doneShown) doneShown - it else doneShown + it },
                 paused = { pausedShown = !pausedShown })
         }
@@ -296,7 +297,7 @@ private fun LazyListScope.group(key: String, rows: List<Pair<String, @Composable
     }
 }
 
-private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: () -> Unit) {
+private fun LazyListScope.nowItems(vm: Seimei, full: Board, n: Now, moreMine: Boolean, more: () -> Unit) {
     if (n.needs > 0) {
         item(key = "needs") { TaskGroupTitle("Needs you", n.needs, LocalTokens.current.warn) }
         val mine = if (moreMine) n.mine else n.mine.take(1)
@@ -308,7 +309,7 @@ private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: 
         }
         // Needs you, the hero: its own corner set against the routine groups
         group("n", rows, 28.dp, 8.dp)
-    } else item(key = "clear") { AllClear(vm) }
+    } else item(key = "clear") { AllClear(full) }
     if (n.running.isNotEmpty()) {
         item(key = "running") { TaskGroupTitle("Running", n.running.size, MaterialTheme.colorScheme.primary) }
         group("r", n.running.map { t -> t.id to { s: Shape -> TaskRow(vm, t, s, "run", listOfNotNull(t.owner, t.current), bar = true) } })
@@ -319,8 +320,7 @@ private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: 
     }
 }
 
-private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>, pausedShown: Boolean, filteredProject: String?, fold: (String) -> Unit, paused: () -> Unit) {
-    val nexts = b.nexts
+private fun LazyListScope.allItems(vm: Seimei, b: Board, nexts: Set<String>, doneShown: List<String>, pausedShown: Boolean, filteredProject: String?, fold: (String) -> Unit, paused: () -> Unit) {
     fun rows(ps: List<Project>) = ps.flatMap { p ->
         val open = filteredProject != null || vm.boardOpen.optBoolean(p.name)
         buildList<Pair<String, @Composable (Shape) -> Unit>> {
@@ -395,6 +395,7 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
     }
     val q = vm.taskArchQuery.trim().lowercase()
     val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { t -> listOf(t.id, t.title, t.project, t.owner).any { it.lowercase().contains(q) } } }
+    val byDay = remember(hits) { hits.groupBy { dayLabel(it.doneAt) } }
     LazyColumn(Modifier.fillMaxSize().then(gesture), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
         item("ahead") {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -417,7 +418,7 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
                 Modifier.fillMaxWidth().padding(32.dp), color = LocalExtra.current.text3, fontSize = 14.sp, textAlign = TextAlign.Center)
         }
         // By the day they were done, as the activity log
-        for ((day, ts) in hits.groupBy { dayLabel(it.doneAt) }) {
+        for ((day, ts) in byDay) {
             item("d:$day") { TaskGroupTitle(day, null, LocalExtra.current.text2) }
             group("a:$day", ts.map { t ->
                 t.id to { s: Shape ->
@@ -659,11 +660,11 @@ private fun Fold(text: String, shape: Shape, onClick: () -> Unit) {
 
 /** In Needs you's place when nothing waits: one row at a needs row's height, on the done tone. */
 @Composable
-private fun AllClear(vm: Seimei) {
+private fun AllClear(full: Board) {
     val tk = LocalTokens.current
     val reduced = reducedMotion()
     val slowSpec = ExpressiveMotion.slowSpatial<Float>()
-    val since = remember(vm.board) { vm.board?.let(::board)?.tasks?.maxOfOrNull { it.doneAt }?.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000.0) }
+    val since = remember(full) { full.tasks.maxOfOrNull { it.doneAt }?.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000.0) }
     Row(Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 68.dp).clip(RoundedCornerShape(28.dp)).background(tk.okContainer)
         .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         // The very sunny tile arrives on the slow expressive spring and then stays still at idle.

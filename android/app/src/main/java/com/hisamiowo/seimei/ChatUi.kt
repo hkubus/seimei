@@ -1,10 +1,10 @@
 package com.hisamiowo.seimei
 
-import android.util.LruCache
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.animation.core.animateDpAsState
@@ -26,12 +26,14 @@ import androidx.compose.ui.unit.IntOffset
 import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.semantics.semantics
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -222,6 +224,11 @@ fun ChatTab(vm: Seimei, lane: String) {
     // Going away brings the reader to the end, where the away block says so (as the web does)
     val away = !vm.online && vm.awaySince != null
     LaunchedEffect(away) { if (away) state.animateScrollToItem(0) }
+    LaunchedEffect(follow, spotKey) {
+        val prev = vm.laneSpot[spotKey]
+        vm.laneSpot[spotKey] = Triple(prev?.first ?: 0, prev?.second ?: 0, follow)
+        vm.onFollowChanged(follow)
+    }
     DisposableEffect(spotKey) { onDispose { vm.laneSpot[spotKey] = Triple(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, follow) } }
     LaunchedEffect(state) { snapshotFlow { state.canScrollBackward }.collect { vm.lifted = it } }
     // Rows that came in since the reader left the end (including hoisted late replies): the jump button counts them
@@ -236,20 +243,20 @@ fun ChatTab(vm: Seimei, lane: String) {
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (!vm.online && vm.awaySince != null) item(key = "away") { Away(vm) }
-        if (liveHere && liveSplit < 0) item(key = "live") { Md(vm.live, live = true) }
-        else if (!liveHere && vm.online && vm.busy && vm.waiting == 0) item(key = "working") { Working() }
-        if (!traj) items(vm.pending.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
+        if (!vm.online && vm.awaySince != null) item(key = "away", contentType = "away") { Away(vm) }
+        if (liveHere && liveSplit < 0) item(key = "live", contentType = "live") { Md(vm.live, live = true) }
+        else if (!liveHere && vm.online && vm.busy && vm.waiting == 0) item(key = "working", contentType = "working") { Working() }
+        if (!traj) items(vm.pending.asReversed(), key = { "p" + it.cid }, contentType = { "pending" }) { PendingMsg(it, vm) }
         if (liveSplit >= 0) {
-            items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { row ->
+            items(rows.subList(0, liveSplit), key = { it.key }, contentType = ::itemContentType) { row ->
                 Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
                     val quote = row.quote(if (traj) "t" else "c")
                     if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
                     else Row(row, vm, chat = !traj) { zoom = it }
                 }
             }
-            item(key = "live") { Md(vm.live, live = true) }
-            items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { row ->
+            item(key = "live", contentType = "live") { Md(vm.live, live = true) }
+            items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = ::itemContentType) { row ->
                 Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
                     val quote = row.quote(if (traj) "t" else "c")
                     if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
@@ -257,7 +264,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                 }
             }
         } else {
-            items(rows, key = { it.key }, contentType = { it::class }) { row ->
+            items(rows, key = { it.key }, contentType = ::itemContentType) { row ->
                 Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
                     val quote = row.quote(if (traj) "t" else "c")
                     if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
@@ -265,7 +272,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                 }
             }
         }
-        if (vm.hasOlder) item(key = "older") {
+        if (vm.hasOlder) item(key = "older", contentType = "older") {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 TextButton({ vm.loadOlder() }, enabled = !vm.loadingOlder) { Text("Load earlier") }
             }
@@ -390,6 +397,26 @@ fun SwipeReply(onReply: () -> Unit, content: @Composable () -> Unit) {
 fun TrigRow(t: Item.Trig) {
     // The line alone, no dot
     Text(t.text, Modifier.padding(top = 8.dp), fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, color = LocalExtra.current.text3)
+}
+
+/** Splits LazyColumn reuse pools by distinct visual layout rather than coarse Kotlin class. */
+internal fun itemContentType(item: Item): String = when (item) {
+    is Item.Day -> "day"
+    is Item.Msg -> when {
+        item.role == "user" && item.fromWorker.isNotEmpty() -> "msg-peer"
+        item.role == "user" -> "msg-user"
+        else -> "msg-asst"
+    }
+    is Item.Trig -> "trig"
+    is Item.Note -> "note"
+    is Item.Activity -> "activity"
+    is Item.Hop -> "hop"
+    is Item.Worker -> "worker-${item.event}"
+    is Item.Swarm -> "swarm"
+    is Item.Approval -> if (item.secret != null) "card-secret" else "card-approval"
+    is Item.Sent -> "sent"
+    is Item.Artifact -> "artifact"
+    is Item.Shown -> "shown"
 }
 
 @Composable
@@ -848,20 +875,15 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
 
 // ---------- markdown ----------
 
-private data class MarkdownKey(val src: String, val link: Long, val codeBg: Long)
-private val markdownBlocks = LruCache<MarkdownKey, List<Block>>(64)
-
 @Composable
 fun Md(src: String, size: Int = 16, color: Color = MaterialTheme.colorScheme.onSurface, select: Boolean = true, live: Boolean = false) {
     val colors = MdColors(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceContainerHigh)
-    // [live] is a reply still streaming: a chart block not closed yet waits as an empty frame.
-    val stream = remember(colors) { MdStream(Markdown(colors)) }
-    val blocks = remember(src, colors, stream, live) {
-        if (live) stream.parse(src, true)
-        else {
-            val key = MarkdownKey(src, colors.link.value.toLong(), colors.codeBg.value.toLong())
-            markdownBlocks.get(key) ?: stream.parse(src, false).also { markdownBlocks.put(key, it) }
-        }
+    val blocks = if (live) {
+        // [live] is a reply still streaming: reuse an incremental parser only for the active live slot.
+        val stream = remember(colors) { MdStream(Markdown(colors)) }
+        remember(src, stream) { stream.parse(src, true) }
+    } else {
+        remember(src, colors) { cachedMarkdownBlocks(src, colors) }
     }
     if (select) SelectionContainer { Blocks(blocks, size, color) } else Blocks(blocks, size, color)
 }
@@ -928,26 +950,45 @@ private fun BlockView(b: Block, size: Int, color: Color) {
             textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().clipToBounds())
         is Block.Table -> androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
             val scroll = rememberScrollState()
-            // At least the width of the text: the columns share it, 140dp each at the least
+            // At least the width of the text: the columns share it, 140dp each at the least.
             val cols = maxOf(1, b.head.size, b.rows.maxOfOrNull { it.size } ?: 0)
             val cell = maxOf(140.dp, maxWidth / cols)
-            // A shade at an edge with more columns beyond it, so a cut on a column edge does not look complete.
-            Box(Modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainer).height(IntrinsicSize.Min)) {
+            val totalW = cell * cols
+            val bg = MaterialTheme.colorScheme.surfaceContainer
+            val shade = remember(bg) { bg.copy(alpha = .85f) }
+            // Draw edge fades in the draw phase so scrolling avoids nested IntrinsicSize and recomposition.
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(bg)
+                    .drawWithContent {
+                        drawContent()
+                        val fw = 16.dp.toPx()
+                        if (scroll.canScrollForward) {
+                            drawRect(
+                                Brush.horizontalGradient(listOf(Color.Transparent, shade), startX = size.width - fw, endX = size.width),
+                                topLeft = Offset(size.width - fw, 0f),
+                                size = Size(fw, size.height),
+                            )
+                        }
+                        if (scroll.canScrollBackward) {
+                            drawRect(
+                                Brush.horizontalGradient(listOf(shade, Color.Transparent), startX = 0f, endX = fw),
+                                topLeft = Offset.Zero,
+                                size = Size(fw, size.height),
+                            )
+                        }
+                    },
+            ) {
                 Box(Modifier.sideScroll(scroll)) {
-                    // Max intrinsic width, so the row dividers span the whole table.
-                    Column(Modifier.width(IntrinsicSize.Max)) {
+                    Column(Modifier.width(totalW)) {
                         TableRow(b.head, head = true, size, cell)
                         for (r in b.rows) {
-                            Box(Modifier.fillMaxWidth().size(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
+                            Box(Modifier.width(totalW).height(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
                             TableRow(r, head = false, size, cell)
                         }
                     }
                 }
-                val shade = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = .85f)
-                val endFade = remember(shade) { Brush.horizontalGradient(listOf(Color.Transparent, shade)) }
-                val startFade = remember(shade) { Brush.horizontalGradient(listOf(shade, Color.Transparent)) }
-                if (scroll.canScrollForward) Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp).background(endFade))
-                if (scroll.canScrollBackward) Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp).background(startFade))
             }
         }
     }
@@ -1313,25 +1354,60 @@ fun WorkerCard(w: Item.Worker, vm: Seimei) {
     }
 }
 
-/** A long body clips with a fade and "Show more": measured, since large text clips far below 400 characters. */
+/** A long body clips with a fade and "Show more" in a single layout pass without an onSizeChanged bounce. */
 @Composable
 fun Clipped(key: String, shape: Shape, bg: Color, content: @Composable () -> Unit) {
     val cs = MaterialTheme.colorScheme
     var open by rememberSaveable(key) { mutableStateOf(false) }
-    var full by remember { mutableIntStateOf(0) }
-    var shown by remember { mutableIntStateOf(0) }
-    val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.fastSpatial()
-    Column(Modifier.fillMaxWidth().clip(shape).background(bg).padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 14.dp)) {
-        Box(Modifier.animateContentSize(sizeSpec).heightIn(max = if (open) 10_000.dp else 200.dp).clipToBounds().onSizeChanged { shown = it.height }) {
-            Box(Modifier.wrapContentHeight(Alignment.Top, unbounded = true).onSizeChanged { full = it.height }) { content() }
-            if (!open && full > shown) {
-                val fade = remember(bg) { Brush.verticalGradient(listOf(Color.Transparent, bg)) }
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp).background(fade))
+    val fade = remember(bg) { Brush.verticalGradient(listOf(Color.Transparent, bg)) }
+    val clipH = remember { IntArray(1) }
+    Layout(
+        content = {
+            Box(
+                Modifier.fillMaxWidth().drawWithContent {
+                    clipRect(right = size.width, bottom = clipH[0].toFloat()) {
+                        this@drawWithContent.drawContent()
+                    }
+                },
+            ) { content() }
+            Box(Modifier.fillMaxWidth().height(28.dp).background(fade))
+            Box(Modifier.fillMaxWidth().background(bg)) {
+                Text(
+                    if (open) "Show less" else "Show more",
+                    color = cs.primary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { open = !open }
+                        .padding(vertical = 14.dp, horizontal = 4.dp),
+                )
             }
-        }
-        if (open || full > shown) {
-            Text(if (open) "Show less" else "Show more", color = cs.primary, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                modifier = Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp)).clickable { open = !open }.padding(vertical = 14.dp, horizontal = 4.dp))
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bg)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 14.dp),
+    ) { measurables, constraints ->
+        val maxPx = 200.dp.roundToPx()
+        val contentP = measurables[0].measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+        val overflows = contentP.height > maxPx
+        val bodyH = if (open) contentP.height else minOf(contentP.height, maxPx)
+        clipH[0] = bodyH
+        val w = if (constraints.hasBoundedWidth) constraints.maxWidth else contentP.width
+        val fadeP = if (!open && overflows) {
+            measurables[1].measure(Constraints.fixed(w, 28.dp.roundToPx()))
+        } else null
+        val btnP = if (open || overflows) {
+            measurables[2].measure(Constraints(minWidth = 0, maxWidth = w, minHeight = 0, maxHeight = Constraints.Infinity))
+        } else null
+        val totalH = bodyH + (btnP?.height ?: 0)
+        layout(w, totalH) {
+            contentP.placeRelative(0, 0)
+            fadeP?.placeRelative(0, (bodyH - fadeP.height).coerceAtLeast(0))
+            btnP?.placeRelative(0, bodyH)
         }
     }
 }
@@ -1417,22 +1493,25 @@ fun settledText(a: Item.Approval): String {
 fun optionText(o: Opt): androidx.compose.ui.text.AnnotatedString {
     val ex = LocalExtra.current
     val tk = LocalTokens.current
-    val code = androidx.compose.ui.text.SpanStyle(fontFamily = FontFamily.Monospace,
-        background = if (o.broad) tk.warn.copy(alpha = .2f).compositeOver(tk.warnContainer) else MaterialTheme.colorScheme.surfaceContainerHighest)
-    val small = androidx.compose.ui.text.SpanStyle(color = if (o.broad) tk.onWarnContainer.copy(alpha = .85f) else ex.text3, fontSize = 12.sp)
-    return androidx.compose.ui.text.buildAnnotatedString {
-        if (o.kind == "rule" && o.rule.isNotEmpty()) {
-            append(if (o.label.startsWith("Always")) "Always allow " else "Allow ")
-            pushStyle(code); append(o.rule); pop()
-            if (o.where.isNotEmpty()) { append(" "); pushStyle(small); append(o.where); pop() }
-            if (o.broad) { append("  "); pushStyle(small.copy(color = tk.onWarnContainer, fontWeight = FontWeight.SemiBold)); append("Allows arbitrary commands"); pop() }
-        } else if (o.where.isNotEmpty() && o.label.endsWith(o.where)) {
-            append(o.label.dropLast(o.where.length).trim()); append(" ")
-            pushStyle(small); append(o.where); pop()
-        } else {
-            append(o.label)
-            // A question's option may explain itself
-            if (o.kind == "choice" && o.where.isNotEmpty()) { append(" "); pushStyle(small); append(o.where); pop() }
+    val surfaceHighest = MaterialTheme.colorScheme.surfaceContainerHighest
+    return remember(o, ex.text3, tk, surfaceHighest) {
+        val code = androidx.compose.ui.text.SpanStyle(fontFamily = FontFamily.Monospace,
+            background = if (o.broad) tk.warn.copy(alpha = .2f).compositeOver(tk.warnContainer) else surfaceHighest)
+        val small = androidx.compose.ui.text.SpanStyle(color = if (o.broad) tk.onWarnContainer.copy(alpha = .85f) else ex.text3, fontSize = 12.sp)
+        androidx.compose.ui.text.buildAnnotatedString {
+            if (o.kind == "rule" && o.rule.isNotEmpty()) {
+                append(if (o.label.startsWith("Always")) "Always allow " else "Allow ")
+                pushStyle(code); append(o.rule); pop()
+                if (o.where.isNotEmpty()) { append(" "); pushStyle(small); append(o.where); pop() }
+                if (o.broad) { append("  "); pushStyle(small.copy(color = tk.onWarnContainer, fontWeight = FontWeight.SemiBold)); append("Allows arbitrary commands"); pop() }
+            } else if (o.where.isNotEmpty() && o.label.endsWith(o.where)) {
+                append(o.label.dropLast(o.where.length).trim()); append(" ")
+                pushStyle(small); append(o.where); pop()
+            } else {
+                append(o.label)
+                // A question's option may explain itself
+                if (o.kind == "choice" && o.where.isNotEmpty()) { append(" "); pushStyle(small); append(o.where); pop() }
+            }
         }
     }
 }
@@ -1442,16 +1521,20 @@ fun optionText(o: Opt): androidx.compose.ui.text.AnnotatedString {
 fun diffText(detail: String): androidx.compose.ui.text.AnnotatedString {
     val ex = LocalExtra.current
     val err = MaterialTheme.colorScheme.error
-    val lines = detail.split('\n')
-    val rest = lines.drop(1).let { if (it.firstOrNull() == "") it.drop(1) else it }
-    return androidx.compose.ui.text.buildAnnotatedString {
-        pushStyle(androidx.compose.ui.text.SpanStyle(color = ex.text3)); append(home(lines[0])); pop()
-        for (l in rest) {
-            append("\n")
-            when {
-                l.startsWith("-") -> { pushStyle(androidx.compose.ui.text.SpanStyle(color = err, background = BAD_BG)); append(l); pop() }
-                l.startsWith("+") -> { pushStyle(androidx.compose.ui.text.SpanStyle(color = ex.ok, background = OK_BG)); append(l); pop() }
-                else -> append(l)
+    val badBg = BAD_BG
+    val okBg = OK_BG
+    return remember(detail, ex.text3, ex.ok, err, badBg, okBg) {
+        val lines = detail.split('\n')
+        val rest = lines.drop(1).let { if (it.firstOrNull() == "") it.drop(1) else it }
+        androidx.compose.ui.text.buildAnnotatedString {
+            pushStyle(androidx.compose.ui.text.SpanStyle(color = ex.text3)); append(home(lines[0])); pop()
+            for (l in rest) {
+                append("\n")
+                when {
+                    l.startsWith("-") -> { pushStyle(androidx.compose.ui.text.SpanStyle(color = err, background = badBg)); append(l); pop() }
+                    l.startsWith("+") -> { pushStyle(androidx.compose.ui.text.SpanStyle(color = ex.ok, background = okBg)); append(l); pop() }
+                    else -> append(l)
+                }
             }
         }
     }
@@ -1460,17 +1543,28 @@ fun diffText(detail: String): androidx.compose.ui.text.AnnotatedString {
 val PEN = icon("M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4")
 val PLAN = icon("M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01")
 
-/** The current time in epoch seconds, re-read each second while [ticking]; a card's countdown hangs on it. */
+/** Flips once when an open card crosses [expires], paused while backgrounded so card roots never recompose at 1 Hz. */
 @Composable
-private fun rememberNow(key: Any, ticking: Boolean): Double {
-    var now by remember(key) { mutableStateOf(System.currentTimeMillis() / 1000.0) }
-    LaunchedEffect(key, ticking) {
-        while (ticking) {
-            now = System.currentTimeMillis() / 1000.0
-            delay(1000)
+private fun rememberExpired(key: Any, open: Boolean, expires: Double): Boolean {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val initial = open && expires > 0 && expires <= System.currentTimeMillis() / 1000.0
+    val expired by produceState(initial, key, open, expires, lifecycle) {
+        if (!open || expires <= 0) {
+            value = false
+            return@produceState
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val now = System.currentTimeMillis() / 1000.0
+            if (expires <= now) {
+                value = true
+                return@repeatOnLifecycle
+            }
+            value = false
+            delay(((expires - now) * 1000.0).toLong().coerceAtLeast(1L))
+            value = true
         }
     }
-    return now
+    return expired
 }
 
 /** An open card's expiry as the web page words it: "Ns left", "M:SS left", "Hh Mm left", then "Expired". */
@@ -1482,6 +1576,28 @@ private fun expiryText(expires: Double, now: Double): String {
     return "${left / 3600}h ${(left % 3600) / 60}m left"
 }
 
+/** Leaf countdown text ticking at 1 Hz only while STARTED, isolating ticks from the parent card. */
+@Composable
+private fun ExpiryCountdown(expires: Double, modifier: Modifier = Modifier) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis() / 1000.0, expires, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val t = System.currentTimeMillis() / 1000.0
+                value = t
+                if (t >= expires) break
+                delay(1000)
+            }
+        }
+    }
+    Text(
+        expiryText(expires, now),
+        style = MaterialTheme.typography.labelMedium,
+        color = LocalExtra.current.text3,
+        modifier = modifier,
+    )
+}
+
 @Composable
 fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     val cs = MaterialTheme.colorScheme
@@ -1489,24 +1605,28 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     var noting by remember(a.aid) { mutableStateOf(false) }
     var note by remember(a.aid) { mutableStateOf("") }
     var expanded by remember(a.aid) { mutableStateOf(false) }
-    // The card's own clock, ticking while it can still expire: the countdown and the terminal state hang on it.
-    val now = rememberNow(a.aid, a.outcome == null && a.expires > 0)
-    val expired = a.outcome == null && a.isExpired(now)
+    // Card root flips once on expiry; the 1 Hz text tick lives in leaf ExpiryCountdown.
+    val expired = rememberExpired(a.aid, a.outcome == null, a.expires)
     // seimei's AskUserQuestion: the options are the answers, the note writes one, Skip leaves it
     val question = a.action == "question"
     // A permission card carries the agent's choices; a card of seimei's own tools is Approve/Deny.
     val perm = a.options.isNotEmpty()
     // The subtitle names what it touches, not the title again: the session a command names, the file an edit writes.
-    val sub = when {
-        perm -> a.sub.ifEmpty { if (a.action == "edit") home(a.detail.substringBefore('\n')).substringAfterLast('/') else "" }
-        a.action == "edit" -> home(a.detail.substringBefore('\n'))
-        a.action == "command" -> a.detail.split(CMD_WORD_RE).toSet().let { words ->
-            vm.sessions.firstOrNull { it.str("name").isNotEmpty() && it.str("name") in words }
-                ?.let { s -> "session ${s.str("name")}" + s.str("project").let { if (it.isEmpty()) "" else " · $it" } }
+    val cmdWords = remember(a.action, a.detail, perm) {
+        if (!perm && a.action == "command") a.detail.split(CMD_WORD_RE).toSet() else emptySet()
+    }
+    val sub by remember(a.action, a.detail, a.sub, perm, cmdWords) {
+        derivedStateOf {
+            when {
+                perm -> a.sub.ifEmpty { if (a.action == "edit") home(a.detail.substringBefore('\n')).substringAfterLast('/') else "" }
+                a.action == "edit" -> home(a.detail.substringBefore('\n'))
+                a.action == "command" -> vm.sessions.firstOrNull { it.str("name").isNotEmpty() && it.str("name") in cmdWords }
+                    ?.let { s -> "session ${s.str("name")}" + s.str("project").let { if (it.isEmpty()) "" else " · $it" } }
+                a.action == "browser" -> "Browser action"
+                a.action == "desktop" -> "Desktop action"
+                else -> null
+            }
         }
-        a.action == "browser" -> "Browser action"
-        a.action == "desktop" -> "Desktop action"
-        else -> null
     }
     val (bg, fg) = when (a.outcome) {
         null -> cs.primaryContainer to cs.onPrimaryContainer
@@ -1541,10 +1661,19 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     val who = if (a.subagent) "$actor's subagent" else actor
     // An answered question keeps only the question and the answer.
     val brief = question && a.outcome != null
-    // A card of a swarm member wears the swarm's badge: the event's own tag (approvals.rs), or the worker row.
-    val swarmWorker = if (a.worker.isNotEmpty()) vm.workers.firstOrNull { it.str("id") == a.worker } else null
-    val swarmTitle = a.swarmTitle.ifEmpty { swarmWorker?.str("swarm_title").orEmpty() }
-    val swarmId = a.swarmId.ifEmpty { swarmWorker?.str("swarm_id").orEmpty() }
+    // Gate vm.workers read on missing swarmTitle so worker SSE heartbeats do not recompose historical cards.
+    val resolvedSwarm by remember(a.worker, a.swarmTitle, a.swarmId) {
+        derivedStateOf {
+            if (a.swarmTitle.isNotEmpty() && a.swarmId.isNotEmpty()) a.swarmTitle to a.swarmId
+            else if (a.worker.isEmpty()) "" to ""
+            else {
+                val w = vm.workers.firstOrNull { it.str("id") == a.worker }
+                a.swarmTitle.ifEmpty { w?.str("swarm_title").orEmpty() } to a.swarmId.ifEmpty { w?.str("swarm_id").orEmpty() }
+            }
+        }
+    }
+    val (swarmTitle, swarmId) = resolvedSwarm
+    val hasLongDetail = remember(a.detail) { a.detail.length > 200 || a.detail.lineSequence().take(4).count() > 3 }
     Card(highlight = a.outcome == null, corner = 28.dp, pad = 16.dp) {
         if (swarmTitle.isNotEmpty() && swarmId.isNotEmpty()) {
             Row(Modifier.padding(bottom = 8.dp)) {
@@ -1561,7 +1690,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         } else {
             val mono = !question
             val isDiff = perm && a.action == "edit"
-            val text = if (isDiff) diffText(a.detail) else androidx.compose.ui.text.AnnotatedString(a.detail)
+            val text = if (isDiff) diffText(a.detail) else remember(a.detail) { androidx.compose.ui.text.AnnotatedString(a.detail) }
             val clip = LocalClipboard.current
             val scope = rememberCoroutineScope()
             Box {
@@ -1587,7 +1716,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             }
         }
         // A settled card caps its detail; the whole record stays a toggle away.
-        if (a.outcome != null && !brief && (a.detail.lineSequence().count() > 3 || a.detail.length > 200)) {
+        if (a.outcome != null && !brief && hasLongDetail) {
             TextButton({ expanded = !expanded }, Modifier.heightIn(min = 48.dp)) {
                 Text(if (expanded) "Show less" else "Show more")
             }
@@ -1626,8 +1755,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         }
         // The live countdown, as the web page words it; a card that waits (expires 0) shows nothing.
         if (a.outcome == null && !expired && a.expires > 0) {
-            Text(expiryText(a.expires, now), style = MaterialTheme.typography.labelMedium,
-                color = LocalExtra.current.text3, modifier = Modifier.padding(top = 4.dp))
+            ExpiryCountdown(a.expires, Modifier.padding(top = 4.dp))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (a.outcome != null || expired) {
@@ -1728,8 +1856,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
     var sent by remember(a.aid) { mutableStateOf("") }
     var error by remember(a.aid) { mutableStateOf("") }
     var reveal by remember(a.aid) { mutableStateOf(false) }
-    val now = rememberNow(a.aid, a.outcome == null && a.expires > 0)
-    val expired = a.outcome == null && a.isExpired(now)
+    val expired = rememberExpired(a.aid, a.outcome == null, a.expires)
     val haptic = LocalHapticFeedback.current
     // Settled anywhere, the card lets go of what was typed
     LaunchedEffect(a.outcome) { if (a.outcome != null) value = "" }
@@ -1769,7 +1896,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
         }
         if (a.outcome == null && !expired) {
             if (a.expires > 0) {
-                Text(expiryText(a.expires, now), style = MaterialTheme.typography.labelMedium, color = ex.text3)
+                ExpiryCountdown(a.expires)
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 // A password field, or a box of many lines for a key; masked until the eye reveals it, and the keyboard learns nothing.
@@ -1978,89 +2105,122 @@ fun Composer(vm: Seimei) {
                 }
             }
         }
-        // Slash completion: a "/word" draft offers the server's commands that start with it, as the web page's menu does.
-        var slashDismissed by remember { mutableStateOf<String?>(null) }
-        val slashItems = remember(vm.commands, vm.draft, slashDismissed) {
-            if (slashDismissed == vm.draft || !SLASH_DRAFT.matches(vm.draft)) emptyList()
-            else vm.commands.filter { it.str("name").startsWith(vm.draft.substring(1), ignoreCase = true) }
-        }
-        if (slashItems.isNotEmpty()) {
-            Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh)) {
-                for (c in slashItems.take(6)) {
-                    val name = c.str("name")
-                    val args = c.str("args")
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-                        val next = "/$name" + if (args.isNotEmpty()) " " else ""
-                        slashDismissed = next
-                        vm.edit(next)
-                    }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("/$name" + if (args.isNotEmpty()) " $args" else "",
-                                style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            val summary = c.str("summary")
-                            if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.labelSmall,
-                                color = LocalExtra.current.text3)
-                        }
-                    }
-                }
-            }
-        }
+        // Slash completion isolated in its own scope so keystrokes do not recompose the attachment strip.
+        SlashCompletionMenu(vm)
         // A 52 pill on surface-container-high (attach 48 inside it), then the 52 round send
         Row(verticalAlignment = Alignment.Bottom) {
-            val x = LocalTokens.current
-            val d = vm.dictation
-            if (d.state == Dictation.State.RECORDING && d.target == "chat") RecordingBar(d, vm.draft, Modifier.weight(1f))
-            else Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(cs.surfaceContainerHigh),
-                verticalAlignment = Alignment.Bottom) {
-                Box(Modifier.padding(start = 4.dp, bottom = 2.dp)) {
-                    IconButton({ menu = true }, Modifier.size(48.dp)) { Icon(Icons.attach, "Attach", Modifier.size(22.dp), tint = x.text3) }
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text("Photos") }, {
-                            menu = false
-                            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }, leadingIcon = { Icon(Icons.photo, null) })
-                        DropdownMenuItem({ Text("Files") }, {
-                            menu = false
-                            pickFiles.launch(arrayOf("*/*"))
-                        }, leadingIcon = { Icon(Icons.doc, null) })
-                    }
-                }
-                val placeholder = vm.activeThread?.str("name")?.ifEmpty { null }?.let { "Message $it" } ?: "Message ${vm.brand}"
-                DraftField(vm.draft, vm::edit, placeholder, "chat", d,
-                    Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
-                    maxLines = 7, focus = focus, onReceiveContent = vm::attachFromKeyboard)
-                if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint(vm.activeThreadId ?: "seimei", vm.draft) }
-            }
+            ComposerDraftPill(vm, focus, menu, { menu = it }, {
+                menu = false
+                pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }, {
+                menu = false
+                pickFiles.launch(arrayOf("*/*"))
+            }, Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
-            val typing = vm.draft.isNotBlank() || vm.attachments.isNotEmpty()
-            var stopping by remember { mutableStateOf(false) }
-            LaunchedEffect(vm.busy) { if (!vm.busy) stopping = false }
-            LaunchedEffect(stopping) {
-                if (stopping) {
-                    delay(3000)
-                    stopping = false
+            ComposerActionButton(vm)
+        }
+    }
+}
+
+@Composable
+private fun SlashCompletionMenu(vm: Seimei) {
+    val cs = MaterialTheme.colorScheme
+    var slashDismissed by remember { mutableStateOf<String?>(null) }
+    val slashItems by remember(vm) {
+        derivedStateOf {
+            val d = vm.draft
+            if (slashDismissed == d || !SLASH_DRAFT.matches(d)) emptyList()
+            else vm.commands.filter { it.str("name").startsWith(d.substring(1), ignoreCase = true) }
+        }
+    }
+    if (slashItems.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh)) {
+        for (c in slashItems.take(6)) {
+            val name = c.str("name")
+            val args = c.str("args")
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                val next = "/$name" + if (args.isNotEmpty()) " " else ""
+                slashDismissed = next
+                vm.edit(next)
+            }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("/$name" + if (args.isNotEmpty()) " $args" else "",
+                        style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    val summary = c.str("summary")
+                    if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.labelSmall,
+                        color = LocalExtra.current.text3)
                 }
             }
-            if (vm.busy && !typing) {
-                // The square Stop on the tonal FAB, 16 corners
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                    .background(if (stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
-                    .clickable(enabled = !stopping, onClickLabel = if (stopping) "Stopping" else "Stop") {
-                        stopping = true
-                        vm.interrupt { stopping = false }
-                    }
-                    .semantics { contentDescription = if (stopping) "Stopping" else "Stop" },
-                    contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp))
-                        .background(if (stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
-                }
-            } else {
-                // Send stays in this slot (never swapped for Call); offline stays tappable so send() explains why.
-                FilledIconButton(vm::send, Modifier.size(52.dp), enabled = typing,
-                    colors = IconButtonDefaults.filledIconButtonColors()) {
-                    Icon(Icons.send, "Send", Modifier.size(20.dp))
-                }
+        }
+    }
+}
+
+@Composable
+private fun ComposerDraftPill(
+    vm: Seimei,
+    focus: FocusRequester,
+    menu: Boolean,
+    onMenu: (Boolean) -> Unit,
+    onPickPhotos: () -> Unit,
+    onPickFiles: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalTokens.current
+    val d = vm.dictation
+    if (d.state == Dictation.State.RECORDING && d.target == "chat") {
+        RecordingBar(d, vm.draft, modifier)
+        return
+    }
+    Row(modifier.heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(cs.surfaceContainerHigh),
+        verticalAlignment = Alignment.Bottom) {
+        Box(Modifier.padding(start = 4.dp, bottom = 2.dp)) {
+            IconButton({ onMenu(true) }, Modifier.size(48.dp)) { Icon(Icons.attach, "Attach", Modifier.size(22.dp), tint = x.text3) }
+            DropdownMenu(menu, { onMenu(false) }) {
+                DropdownMenuItem({ Text("Photos") }, onPickPhotos, leadingIcon = { Icon(Icons.photo, null) })
+                DropdownMenuItem({ Text("Files") }, onPickFiles, leadingIcon = { Icon(Icons.doc, null) })
             }
+        }
+        val placeholder = remember(vm.activeThreadId, vm.threads, vm.allThreads, vm.brand) {
+            vm.activeThread?.str("name")?.ifEmpty { null }?.let { "Message $it" } ?: "Message ${vm.brand}"
+        }
+        DraftField(vm.draft, vm::edit, placeholder, "chat", d,
+            Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
+            maxLines = 7, focus = focus, onReceiveContent = vm::attachFromKeyboard)
+        if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint(vm.activeThreadId ?: "seimei", vm.draft) }
+    }
+}
+
+@Composable
+private fun ComposerActionButton(vm: Seimei) {
+    val cs = MaterialTheme.colorScheme
+    val typing by remember(vm) { derivedStateOf { vm.draft.isNotBlank() || vm.attachments.isNotEmpty() } }
+    var stopping by remember { mutableStateOf(false) }
+    LaunchedEffect(vm.busy) { if (!vm.busy) stopping = false }
+    LaunchedEffect(stopping) {
+        if (stopping) {
+            delay(3000)
+            stopping = false
+        }
+    }
+    if (vm.busy && !typing) {
+        // The square Stop on the tonal FAB, 16 corners
+        Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
+            .background(if (stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
+            .clickable(enabled = !stopping, onClickLabel = if (stopping) "Stopping" else "Stop") {
+                stopping = true
+                vm.interrupt { stopping = false }
+            }
+            .semantics { contentDescription = if (stopping) "Stopping" else "Stop" },
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp))
+                .background(if (stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
+        }
+    } else {
+        // Send stays in this slot (never swapped for Call); offline stays tappable so send() explains why.
+        FilledIconButton(vm::send, Modifier.size(52.dp), enabled = typing,
+            colors = IconButtonDefaults.filledIconButtonColors()) {
+            Icon(Icons.send, "Send", Modifier.size(20.dp))
         }
     }
 }

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -34,6 +33,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -174,10 +175,12 @@ private fun Plot(c: Chart) {
         val d = density.density
         val width = if (constraints.maxWidth == Constraints.Infinity) 360 * d else constraints.maxWidth.toFloat()
         val measurer = rememberTextMeasurer(cacheSize = 64)
-        val style = TextStyle(fontSize = 11.5.sp, fontFamily = Sans, fontFeatureSettings = "tnum")
+        val style = remember { TextStyle(fontSize = 11.5.sp, fontFamily = Sans, fontFeatureSettings = "tnum") }
         val charW = remember(measurer, style) { measurer.measure("0123456789", style).size.width / 10f }
         val t = LocalTokens.current
-        val k = Kit(d, charW, measurer, style, t.chart, t.text, t.text2, t.text3, t.containerHigh, t.outline, t.surface, t.containerHighest)
+        val k = remember(d, charW, measurer, style, t) {
+            Kit(d, charW, measurer, style, t.chart, t.text, t.text2, t.text3, t.containerHigh, t.outline, t.surface, t.containerHighest)
+        }
         when (c) {
             is Chart.Columns -> if (c.bar && c.horizontal) RowsPlot(c, width, k) else ColumnsPlot(c, width, k)
             is Chart.Scatter -> ScatterPlot(c, width, k)
@@ -286,22 +289,30 @@ private class Seg(val si: Int, val base: Float, val end: Float, val outer: Boole
 // A stack's segments in px along [at]: a 2dp gap from the one below, and only the stack's outer ends rounded. One too thin to see is left out.
 private fun segments(stack: List<Pair<Double, Double>?>, at: (Double) -> Float, d: Float): List<Seg> {
     val up = sign(at(1.0) - at(0.0))
-    val out = ArrayList<Seg>()
-    stack.forEachIndexed { si, sp ->
-        if (sp == null) return@forEachIndexed
+    var lastPos = -1
+    var lastNeg = -1
+    for (i in stack.lastIndex downTo 0) {
+        val sp = stack[i] ?: continue
+        if (sp.second > 0 && lastPos == -1) lastPos = i
+        if (sp.second <= 0 && lastNeg == -1) lastNeg = i
+        if (lastPos != -1 && lastNeg != -1) break
+    }
+    val out = ArrayList<Seg>(stack.size)
+    for (si in stack.indices) {
+        val sp = stack[si] ?: continue
         val (from, to) = sp
         val base = if (from == 0.0) at(0.0) else at(from) + (if (to > 0) 2 else -2) * d * up
-        val outer = stack.drop(si + 1).none { o -> o != null && (o.second > 0) == (to > 0) }
-        if (abs(base - at(to)) >= 1) out.add(Seg(si, base, at(to), outer))
+        val outer = si == (if (to > 0) lastPos else lastNeg)
+        val end = at(to)
+        if (abs(base - end) >= 1) out.add(Seg(si, base, end, outer))
     }
     return out
 }
 
-private fun seriesTip(c: Chart.Columns, i: Int, k: Kit): List<TipLine> {
+private fun seriesTip(c: Chart.Columns, i: Int, k: Kit, stackedTotal: Double?): List<TipLine> {
     val single = c.series.size == 1
     val lines = c.series.mapIndexed { si, se -> TipLine(se.data[i]?.let { chartNum(it, c.unit) } ?: "–", if (single) null else c.names[si], k.series[si]) }
-    val total = if (c.isStacked) stackTotals(c)[i] else null
-    return if (total != null) lines + TipLine(chartNum(total, c.unit), "total", null, indent = true) else lines
+    return if (stackedTotal != null) lines + TipLine(chartNum(stackedTotal, c.unit), "total", null, indent = true) else lines
 }
 
 /** The readout over the plot, [start] or [end] px in from a side and [top] or [bottom] px from an edge. */
@@ -344,6 +355,7 @@ private class Cols(val c: Chart.Columns, val width: Float, k: Kit) {
     val dashFx = dash(d)
     val n = c.x.size
     val spans = if (c.isStacked) stackSpans(c) else emptyList()
+    val totals = if (c.isStacked) stackTotals(c) else emptyList()
     val ticks: List<Double>
     val tickText: List<String>
     val lo: Double
@@ -355,6 +367,7 @@ private class Cols(val c: Chart.Columns, val width: Float, k: Kit) {
     val band: Float
     val cut: Int
     val step: Int
+    val segs: List<List<Seg>>
 
     init {
         val all = plotted(c, spans)
@@ -381,6 +394,7 @@ private class Cols(val c: Chart.Columns, val width: Float, k: Kit) {
         cut = if (every) minOf(12, room) else 12
         val labelW = minOf(c.x.maxOf { it.length }, cut) * k.charW + 10 * d
         step = if (every) 1 else maxOf(1, ceil(n / maxOf(1f, floor(plotW / labelW))).toInt())
+        segs = if (c.isStacked) spans.map { segments(it, ::y, d) } else emptyList()
     }
 
     fun y(v: Double) = (TOP + PLOT_H) * d - ((v - lo) / (if (hi == lo) 1.0 else hi - lo)).toFloat() * PLOT_H * d
@@ -424,9 +438,11 @@ private fun ColumnsPlot(c: Chart.Columns, width: Float, k: Kit) {
             val groupW = minOf(g.band * 0.72f, (24f * per + 2f * (per - 1)) * d)
             val barW = maxOf(d, minOf(24 * d, (groupW - 2 * d * (per - 1)) / per))
             if (c.isStacked) {
-                g.spans.forEachIndexed { i, stack ->
-                    for (sg in segments(stack, g::y, d)) {
-                        drawPath(barPath(g.bar, g.x(i) - barW / 2, barW, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alphaOf(i))
+                g.segs.forEachIndexed { i, segList ->
+                    val alpha = alphaOf(i)
+                    val bx = g.x(i) - barW / 2
+                    for (sg in segList) {
+                        drawPath(barPath(g.bar, bx, barW, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alpha)
                     }
                 }
             } else if (c.bar) {
@@ -459,8 +475,9 @@ private fun ColumnsPlot(c: Chart.Columns, width: Float, k: Kit) {
         }
         at?.let { i ->
             val x = g.x(i)
-            if (x < width / 2) Tip(k, c.x[i], seriesTip(c, i, k), start = x + 12 * d, top = 0f)
-            else Tip(k, c.x[i], seriesTip(c, i, k), end = width - x + 12 * d, top = 0f)
+            val tipLines = seriesTip(c, i, k, g.totals.getOrNull(i))
+            if (x < width / 2) Tip(k, c.x[i], tipLines, start = x + 12 * d, top = 0f)
+            else Tip(k, c.x[i], tipLines, end = width - x + 12 * d, top = 0f)
         }
     }
 }
@@ -486,6 +503,7 @@ private class HRows(val c: Chart.Columns, val width: Float, k: Kit) {
     val left: Float
     val negRoom: Float
     val plotW: Float
+    val segs: List<List<Seg>>
 
     init {
         val all = plotted(c, spans)
@@ -497,6 +515,7 @@ private class HRows(val c: Chart.Columns, val width: Float, k: Kit) {
         left = minOf(c.x.maxOf { it.length }, cut) * k.charW + 10 * d
         negRoom = if (lo < 0) endW(true) else 0f
         plotW = maxOf(40 * d, width - left - negRoom - endW(false))
+        segs = if (c.isStacked) spans.map { segments(it, ::v, d) } else emptyList()
     }
 
     fun v(value: Double) = left + negRoom + ((value - lo) / (if (hi == lo) 1.0 else hi - lo)).toFloat() * plotW
@@ -525,7 +544,7 @@ private fun RowsPlot(c: Chart.Columns, width: Float, k: Kit) {
                 val alpha = if (sel == null || sel == i) 1f else DIM
                 if (c.isStacked) {
                     val stack = g.spans[i]
-                    for (sg in segments(stack, g::v, d)) {
+                    for (sg in g.segs[i]) {
                         drawPath(hbarPath(g.bar, g.rowTop(i), g.thick, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alpha)
                     }
                     val total = g.totals[i]
@@ -542,7 +561,7 @@ private fun RowsPlot(c: Chart.Columns, width: Float, k: Kit) {
             }
         }
         at?.let { i ->
-            val lines = seriesTip(c, i, k)
+            val lines = seriesTip(c, i, k, g.totals.getOrNull(i))
             if (g.rowTop(i) + g.rowH < g.height / 2 || g.n < 4) Tip(k, c.x[i], lines, start = g.left, top = g.rowTop(i) + g.rowH)
             else Tip(k, c.x[i], lines, start = g.left, bottom = g.height - g.rowTop(i) + 4 * d)
         }
@@ -840,7 +859,7 @@ private fun TimelinePlot(c: Chart.Timeline, width: Float, k: Kit) {
     var at by remember(c) { mutableStateOf<Int?>(null) }
     val d = k.d
     val heightDp = with(LocalDensity.current) { g.height.toDp() }
-    val bold = k.style.copy(fontWeight = FontWeight.SemiBold)
+    val bold = remember(k.style) { k.style.copy(fontWeight = FontWeight.SemiBold) }
     Box(Modifier.fillMaxWidth().height(heightDp)) {
         Canvas(Modifier.fillMaxWidth().height(heightDp).pointerInput(g) { detectTapGestures { p -> g.pick(p.x, p.y).let { at = if (at == it) null else it } } }) {
             for (tk in g.ticks) {
@@ -895,6 +914,26 @@ private class Cal(val c: Chart.Calendar, width: Float, k: Kit) {
     private val lo = minOf(0.0, c.days.minOf { it.value })
     private val hi = c.days.maxOf { it.value }
     val index = c.days.withIndex().associate { (i, day) -> day.day to i }
+    // Precompute month header positions once so redraws avoid 378x LocalDate.ofEpochDay allocations.
+    val monthLabels: List<Pair<Float, String>> = run {
+        val out = ArrayList<Pair<Float, String>>(14)
+        var named = Float.NEGATIVE_INFINITY
+        for (w in 0 until weeks) {
+            val base = start + w * 7
+            var first: Long? = null
+            for (wd in 0..6) {
+                val day = base + wd
+                if (monthDay(day).second == 1) { first = day; break }
+            }
+            val namedDay = first ?: if (w == 0) base + 6 else null
+            val lx = CAL_LEFT * d + w * pitch
+            if (namedDay != null && lx - named >= 3 * k.charW + 6 * d) {
+                out.add(lx to monthName(monthDay(namedDay).first))
+                named = lx
+            }
+        }
+        out
+    }
 
     fun strength(v: Double) = if (hi > lo) ((v - lo) / (hi - lo)).toFloat() else 1f
     fun spot(day: Long): Offset {
@@ -911,31 +950,22 @@ private class Cal(val c: Chart.Calendar, width: Float, k: Kit) {
 
 @Composable
 private fun CalendarPlot(c: Chart.Calendar, width: Float, k: Kit) {
-    val g = remember(c, width) { Cal(c, width, k) }
+    val g = remember(c, width, k.charW) { Cal(c, width, k) }
     var at by remember(c) { mutableStateOf<Int?>(null) }
     val d = k.d
     val heightDp = with(LocalDensity.current) { g.height.toDp() }
     Box(Modifier.fillMaxWidth().height(heightDp)) {
         Canvas(Modifier.fillMaxWidth().height(heightDp).pointerInput(g) { detectTapGestures { p -> g.pick(p.x, p.y).let { at = if (at == it) null else it } } }) {
             WEEKDAYS.forEachIndexed { wd, name -> if (name.isNotEmpty()) label(k, name, 0f, CAL_TOP * d + wd * g.pitch + g.cell / 2, k.text2) }
+            for ((lx, mName) in g.monthLabels) {
+                label(k, mName, lx, (CAL_TOP - 6) * d, k.text3, middle = false)
+            }
             val sel = at
             val corner = CornerRadius(minOf(2 * d, g.cell / 3))
             val box = Size(g.cell, g.cell)
-            var named = Float.NEGATIVE_INFINITY
             for (w in 0 until g.weeks) {
                 val base = g.start + w * 7
-                var first: Long? = null
-                for (wd in 0..6) {
-                    val day = base + wd
-                    if (monthDay(day).second == 1) { first = day; break }
-                }
-                // A month's name over the week it starts in (the first week's too), where the last name left room.
-                val namedDay = first ?: if (w == 0) base + 6 else null
                 val lx = CAL_LEFT * d + w * g.pitch
-                if (namedDay != null && lx - named >= 3 * k.charW + 6 * d) {
-                    label(k, monthName(monthDay(namedDay).first), lx, (CAL_TOP - 6) * d, k.text3, middle = false)
-                    named = lx
-                }
                 for (wd in 0..6) {
                     val day = base + wd
                     val i = g.index[day]
@@ -967,8 +997,8 @@ private fun TreemapPlot(c: Chart.Treemap, width: Float, k: Kit) {
     val tiles = remember(c, width) { squarify(c.items.map { it.value }, width, h) }
     var at by remember(c) { mutableStateOf<Int?>(null) }
     val max = c.items[0].value
-    val total = c.items.sumOf { it.value }
-    val bold = k.style.copy(fontWeight = FontWeight.SemiBold)
+    val total = remember(c) { c.items.sumOf { it.value } }
+    val bold = remember(k.style) { k.style.copy(fontWeight = FontWeight.SemiBold) }
     fun pick(p: Offset) = tiles.firstOrNull { p.x >= it.x && p.x < it.x + it.w && p.y >= it.y && p.y < it.y + it.h }?.i
     Box(Modifier.fillMaxWidth().height(TREE_H.dp)) {
         Canvas(Modifier.fillMaxWidth().height(TREE_H.dp).pointerInput(tiles) { detectTapGestures { p -> pick(p).let { at = if (at == it) null else it } } }) {
@@ -1008,16 +1038,42 @@ private class TRow(val name: String, val cells: List<Cell>, val same: Boolean = 
 @Composable
 private fun ChartTable(head: List<AnnotatedString>, rows: List<TRow>) {
     val t = LocalTokens.current
+    val shade = remember { Color.Black.copy(alpha = .45f) }
+    val tnum = remember { TextStyle(fontFeatureSettings = "tnum") }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scroll = rememberScrollState()
         // The columns share the width: the names 112dp at the least, the values 88dp.
         val even = maxWidth / (head.size + 1)
         val name = maxOf(112.dp, even)
         val cell = if (even >= 112.dp) even else maxOf(88.dp, (maxWidth - name) / head.size)
-        Box(Modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainer).height(IntrinsicSize.Min)) {
+        val totalW = name + cell * head.size
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .drawWithContent {
+                    drawContent()
+                    // Draw edge fades in the draw phase so scrolling never triggers IntrinsicSize or recomposition.
+                    val fw = 16.dp.toPx()
+                    if (scroll.canScrollForward) {
+                        drawRect(
+                            Brush.horizontalGradient(listOf(Color.Transparent, shade), startX = size.width - fw, endX = size.width),
+                            topLeft = Offset(size.width - fw, 0f),
+                            size = Size(fw, size.height),
+                        )
+                    }
+                    if (scroll.canScrollBackward) {
+                        drawRect(
+                            Brush.horizontalGradient(listOf(shade, Color.Transparent), startX = 0f, endX = fw),
+                            topLeft = Offset.Zero,
+                            size = Size(fw, size.height),
+                        )
+                    }
+                },
+        ) {
             Box(Modifier.sideScroll(scroll)) {
-                Column(Modifier.width(IntrinsicSize.Max)) {
-                    Row {
+                Column(Modifier.width(totalW)) {
+                    Row(Modifier.width(totalW)) {
                         Spacer(Modifier.width(name))
                         for (h in head) Text(
                             h, Modifier.width(cell).padding(horizontal = 12.dp, vertical = 10.dp),
@@ -1025,29 +1081,34 @@ private fun ChartTable(head: List<AnnotatedString>, rows: List<TRow>) {
                         )
                     }
                     for (r in rows) {
-                        Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
-                        Row(Modifier.height(IntrinsicSize.Min)) {
+                        Box(Modifier.width(totalW).height(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
+                        Row(
+                            Modifier
+                                .width(totalW)
+                                .drawBehind {
+                                    // Draw cell tints across full row height without IntrinsicSize.Min.
+                                    val namePx = name.toPx()
+                                    val cellPx = cell.toPx()
+                                    r.cells.forEachIndexed { ci, c ->
+                                        c.tint?.let { tint ->
+                                            drawRect(tint, topLeft = Offset(namePx + ci * cellPx, 0f), size = Size(cellPx, size.height))
+                                        }
+                                    }
+                                },
+                        ) {
                             Text(
                                 r.name, Modifier.width(name).padding(horizontal = 12.dp, vertical = 10.dp),
                                 fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, color = if (r.same) t.text3 else t.text,
                             )
                             for (c in r.cells) Text(
-                                c.text, Modifier.width(cell).fillMaxHeight().background(c.tint ?: Color.Transparent).padding(horizontal = 12.dp, vertical = 10.dp),
+                                c.text, Modifier.width(cell).padding(horizontal = 12.dp, vertical = 10.dp),
                                 fontSize = 13.sp, lineHeight = 18.sp, fontWeight = if (c.best) FontWeight.SemiBold else null,
-                                color = if (c.none || r.same) t.text3 else t.text, style = TextStyle(fontFeatureSettings = "tnum"),
+                                color = if (c.none || r.same) t.text3 else t.text, style = tnum,
                             )
                         }
                     }
                 }
             }
-            // A shade at an edge with more columns beyond it.
-            val shade = Color.Black.copy(alpha = .45f)
-            if (scroll.canScrollForward) Box(
-                Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp).background(Brush.horizontalGradient(listOf(Color.Transparent, shade))),
-            )
-            if (scroll.canScrollBackward) Box(
-                Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp).background(Brush.horizontalGradient(listOf(shade, Color.Transparent))),
-            )
         }
     }
 }
@@ -1062,19 +1123,23 @@ private fun bare(v: Double, unit: String?): String {
 @Composable
 private fun MatrixTable(c: Chart.Matrix) {
     val t = LocalTokens.current
-    val head = c.columns.map { col ->
-        buildAnnotatedString {
-            append(col.name)
-            col.unit?.let { withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = t.text3)) { append(" $it") } }
+    val head = remember(c, t.text3) {
+        c.columns.map { col ->
+            buildAnnotatedString {
+                append(col.name)
+                col.unit?.let { withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = t.text3)) { append(" $it") } }
+            }
         }
     }
-    val rows = c.rows.mapIndexed { ri, name ->
-        TRow(name, c.columns.mapIndexed { ci, col ->
-            val v = c.values[ri][ci]
-            val rank = c.rank(ri, ci)
-            // 8% of the chart color at the worst to 50% at the best; the text stays readable on both.
-            Cell(v?.let { bare(it, col.unit) } ?: "–", rank?.let { t.chart[0].copy(alpha = (0.08 + 0.42 * it).toFloat()) }, best = rank == 1.0, none = v == null)
-        })
+    val rows = remember(c, t.chart) {
+        c.rows.mapIndexed { ri, name ->
+            TRow(name, c.columns.mapIndexed { ci, col ->
+                val v = c.values[ri][ci]
+                val rank = c.rank(ri, ci)
+                // 8% of the chart color at the worst to 50% at the best; the text stays readable on both.
+                Cell(v?.let { bare(it, col.unit) } ?: "–", rank?.let { t.chart[0].copy(alpha = (0.08 + 0.42 * it).toFloat()) }, best = rank == 1.0, none = v == null)
+            })
+        }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         ChartTable(head, rows)
@@ -1085,11 +1150,14 @@ private fun MatrixTable(c: Chart.Matrix) {
 @Composable
 private fun CompareTable(c: Chart.Compare) {
     val t = LocalTokens.current
-    val rows = c.rows.map { r ->
-        TRow(r.label, r.values.mapIndexed { ci, v ->
-            val best = v != null && r.best == ci
-            Cell(v ?: "–", if (best) t.chart[0].copy(alpha = 0.22f) else null, best = best, none = v == null)
-        }, same = r.same)
+    val head = remember(c) { c.columns.map { AnnotatedString(it) } }
+    val rows = remember(c, t.chart) {
+        c.rows.map { r ->
+            TRow(r.label, r.values.mapIndexed { ci, v ->
+                val best = v != null && r.best == ci
+                Cell(v ?: "–", if (best) t.chart[0].copy(alpha = 0.22f) else null, best = best, none = v == null)
+            }, same = r.same)
+        }
     }
-    ChartTable(c.columns.map { AnnotatedString(it) }, rows)
+    ChartTable(head, rows)
 }

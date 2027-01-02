@@ -69,6 +69,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 val LocalSeimei = staticCompositionLocalOf<Seimei?> { null }
+private const val LOCAL_FILE_MAX_LINE_CHARS = 320
+private const val LOCAL_FILE_MAX_WIDTH_DP = 2400f
 
 /** Inline thumbnail for `![alt](file:///.../img.png)` blocks; tapping opens the fullscreen viewer. */
 @Composable
@@ -178,8 +180,9 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
             } else {
                 val hlBg = cs.primary.copy(alpha = 0.16f)
                 val gutterW = (preview.lines.size.toString().length.coerceAtLeast(3) * 8 + 8).dp
-                val maxChars = remember(preview.lines) { preview.lines.maxOfOrNull { it.length } ?: 0 }
-                val contentW = gutterW + (maxChars * 7.6f + 36f).dp
+                // Cap measured line width so minified single-line files cannot produce >100k dp LazyColumn layouts.
+                val maxChars = remember(preview.lines) { (preview.lines.maxOfOrNull { it.length } ?: 0).coerceAtMost(LOCAL_FILE_MAX_LINE_CHARS) }
+                val contentW = (gutterW + (maxChars * 7.6f + 36f).dp).coerceAtMost(LOCAL_FILE_MAX_WIDTH_DP.dp)
                 BoxWithConstraints(
                     Modifier
                         .fillMaxWidth()
@@ -194,9 +197,10 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
                             state = listState,
                             modifier = Modifier.width(sheetW).padding(vertical = 8.dp),
                         ) {
-                            itemsIndexed(preview.lines) { idx, line ->
+                            itemsIndexed(preview.lines, key = { idx, _ -> idx }, contentType = { _, _ -> "line" }) { idx, line ->
                                 val n = idx + 1
                                 val hit = lo > 0 && n in lo..hi
+                                val shown = if (line.length > LOCAL_FILE_MAX_LINE_CHARS) line.take(LOCAL_FILE_MAX_LINE_CHARS) + "…" else line.ifEmpty { " " }
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
@@ -213,7 +217,7 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
                                         modifier = Modifier.width(gutterW).padding(end = 10.dp),
                                     )
                                     Text(
-                                        line.ifEmpty { " " },
+                                        shown,
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 12.sp,
                                         lineHeight = 18.sp,

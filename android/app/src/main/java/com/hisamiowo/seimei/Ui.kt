@@ -672,7 +672,8 @@ fun AppScreen(vm: Seimei) {
             label = "sheetCorner",
         )
         // The page sheet: surface-low under the header/tabs, backed by barColor so rounded top corners never expose a darker gap.
-        androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
+        // Pause tab animations when either an agent page or a swarm page covers the tab.
+        androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null && vm.swarmOpen == null)) {
         Box(
             Modifier.weight(1f)
                 .background(bar)
@@ -843,9 +844,12 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     Row(Modifier.background(barColor(vm)).statusBarsPadding().fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         val agents = remember(vm.workers, vm.sessions, vm.seen) { agentCounts(vm) }
-        val count = drawerNewsCount(vm, agents.second)
-        val asking = agents.second > 0 ||
-            vm.threads.any { it.str("id") != vm.activeThreadId && it.optInt("pending_cards") > 0 }
+        val count = remember(vm.threads, vm.activeThreadId, vm.unread, vm.tab, vm.page, vm.foreground, agents.second) {
+            drawerNewsCount(vm, agents.second)
+        }
+        val asking = remember(vm.threads, vm.activeThreadId, agents.second) {
+            agents.second > 0 || vm.threads.any { it.str("id") != vm.activeThreadId && it.optInt("pending_cards") > 0 }
+        }
         val hasUpdate = vm.release != null
         val menuDesc = when {
             count > 0 -> "Open menu, $count waiting"
@@ -868,7 +872,7 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
                 Icon(Icons.menu, menuDesc, tint = if (hasUpdate) cs.primary else LocalContentColor.current)
             }
         }
-        val activeThread = vm.activeThread
+        val activeThread = remember(vm.activeThreadId, vm.threads, vm.allThreads) { vm.activeThread }
         val titleText = if (vm.tab == "chat") activeThread?.str("name")?.ifEmpty { null } ?: vm.brand else TITLES[vm.tab]!!
         val inTraj = vm.tab == "chat" && vm.lane == "t"
         val threadSub = if (vm.tab == "chat") {

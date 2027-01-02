@@ -173,9 +173,7 @@ fun SwarmPage(vm: Seimei, id: String) {
             }
             return@Surface
         }
-        val s = row.swarm()
-        var draft by remember(id) { mutableStateOf("") }
-        var busy by remember(id) { mutableStateOf(false) }
+        val s = remember(row) { row.swarm() }
         var confirmClose by remember(id) { mutableStateOf(false) }
         val list = rememberLazyListState()
         // The IME brings its own inset; the navigation bar padding applies only when it is not showing.
@@ -196,12 +194,12 @@ fun SwarmPage(vm: Seimei, id: String) {
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list,
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (s.goal.isNotEmpty()) item("goal") {
+                if (s.goal.isNotEmpty()) item("goal", contentType = "goal") {
                     Text(s.goal, style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text2,
                         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                             .background(cs.surfaceContainer).padding(14.dp))
                 }
-                item("roster") {
+                item("roster", contentType = "roster") {
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainer).padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Roster", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
@@ -224,15 +222,15 @@ fun SwarmPage(vm: Seimei, id: String) {
                         }
                     }
                 }
-                item("board-head") {
+                item("board-head", contentType = "head") {
                     Text("Board", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3,
                         modifier = Modifier.padding(top = 4.dp, start = 4.dp))
                 }
-                if (s.board.isEmpty()) item("board-empty") {
+                if (s.board.isEmpty()) item("board-empty", contentType = "empty") {
                     Text("No posts yet. Say hello below.", style = MaterialTheme.typography.bodyMedium,
                         color = LocalExtra.current.text3, modifier = Modifier.padding(16.dp))
                 }
-                items(s.board, key = { "p${it.id}" }) { p ->
+                items(s.board, key = { "p${it.id}" }, contentType = { "post" }) { p ->
                     val mine = p.from == "coordinator"
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(if (mine) cs.primaryContainer else cs.surfaceContainer).padding(12.dp),
@@ -250,31 +248,9 @@ fun SwarmPage(vm: Seimei, id: String) {
                     }
                 }
             }
-            // The composer: a post to the board, waking the @mentioned idle members.
+            // The composer: isolated so typing does not recompose SwarmPage or re-parse the board.
             if (s.status == "running" || s.status == "done") {
-                Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    TextField(draft, { draft = it }, Modifier.weight(1f), singleLine = true,
-                        placeholder = { Text("Message the swarm") },
-                        shape = RoundedCornerShape(24.dp), colors = fieldColors(),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = {
-                            if (draft.trim().isNotEmpty() && !busy) {
-                                busy = true
-                                vm.swarmPost(s.id, draft.trim()) { busy = false; draft = "" }
-                            }
-                        }))
-                    Spacer(Modifier.width(8.dp))
-                    val canPost = draft.isNotBlank() && !busy
-                    IconButton({
-                        busy = true
-                        vm.swarmPost(s.id, draft.trim()) { busy = false; draft = "" }
-                    }, Modifier.size(48.dp).clip(CircleShape).background(if (canPost) cs.primary else cs.primary.copy(alpha = .38f))
-                        .semantics { contentDescription = "Post" }, enabled = canPost) {
-                        if (busy) Loader(20.dp, contained = false, color = cs.onPrimary)
-                        else Icon(Icons.send, null, Modifier.size(20.dp), tint = cs.onPrimary)
-                    }
-                }
+                SwarmComposer(vm, s.id)
             }
             // Pause / Resume / Stop / Close, by what the status allows.
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
@@ -304,6 +280,38 @@ fun SwarmPage(vm: Seimei, id: String) {
                 },
                 dismissButton = { TextButton({ confirmClose = false }) { Text("Cancel") } },
             )
+        }
+    }
+}
+
+// ---------- the swarm composer (isolated from SwarmPage) ----------
+
+@Composable
+private fun SwarmComposer(vm: Seimei, swarmId: String) {
+    val cs = MaterialTheme.colorScheme
+    var draft by remember(swarmId) { mutableStateOf("") }
+    var busy by remember(swarmId) { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        TextField(draft, { draft = it }, Modifier.weight(1f), singleLine = true,
+            placeholder = { Text("Message the swarm") },
+            shape = RoundedCornerShape(24.dp), colors = fieldColors(),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = {
+                if (draft.trim().isNotEmpty() && !busy) {
+                    busy = true
+                    vm.swarmPost(swarmId, draft.trim()) { busy = false; draft = "" }
+                }
+            }))
+        Spacer(Modifier.width(8.dp))
+        val canPost = draft.isNotBlank() && !busy
+        IconButton({
+            busy = true
+            vm.swarmPost(swarmId, draft.trim()) { busy = false; draft = "" }
+        }, Modifier.size(48.dp).clip(CircleShape).background(if (canPost) cs.primary else cs.primary.copy(alpha = .38f))
+            .semantics { contentDescription = "Post" }, enabled = canPost) {
+            if (busy) Loader(20.dp, contained = false, color = cs.onPrimary)
+            else Icon(Icons.send, null, Modifier.size(20.dp), tint = cs.onPrimary)
         }
     }
 }

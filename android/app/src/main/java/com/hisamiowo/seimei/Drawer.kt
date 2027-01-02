@@ -198,7 +198,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
     ModalDrawerSheet(drawerContainerColor = cs.surfaceContainer, drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
             val tk = LocalTokens.current
-            val openThreads = sortedOpenThreads(vm.threads)
+            val openThreads = remember(vm.threads) { sortedOpenThreads(vm.threads) }
             val hasTree = openThreads.isNotEmpty() || vm.threadsArchived > 0
             val collapsed = hasTree && vm.drawerThreadsCollapsed
             val chatOn = tab == "chat" && vm.activeThreadId == null
@@ -324,8 +324,10 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                             Icon(if (vm.drawerArchivedThreadsOpen) Icons.expand else Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
                         }
                         if (vm.drawerArchivedThreadsOpen) {
-                            val archived = (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }
-                                .sortedByDescending { t -> t.optDouble("updated", 0.0).let { if (it > 0 && !it.isNaN()) it else t.optDouble("created", 0.0) } }
+                            val archived = remember(vm.allThreads) {
+                                (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }
+                                    .sortedByDescending { t -> t.optDouble("updated", 0.0).let { if (it > 0 && !it.isNaN()) it else t.optDouble("created", 0.0) } }
+                            }
                             for (t in archived) {
                                 val tid = t.str("id")
                                 val active = tab == "chat" && vm.activeThreadId == tid
@@ -364,7 +366,8 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             Item("Tasks", { Ico(Icons.list) }, on = tab == "tasks") { vm.show("tasks") }
             Rule()
             Head("Agents", on = tab == "agents") { vm.show("agents") }
-            for ((project, group) in groupSidebarAgents(recentAgents(vm))) {
+            val sidebarAgents = remember(vm.workers, vm.sessions, vm.seen) { groupSidebarAgents(recentAgents(vm)) }
+            for ((project, group) in sidebarAgents) {
                 Row(
                     Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, top = 6.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -467,10 +470,13 @@ fun WatchesTab(vm: Seimei) {
         }
         return EmptyState(Icons.watch.getValue("time"), "No watches", "Timers and active triggers appear here.")
     }
+    val watchGroups = remember(vm.watches) {
+        WATCH_GROUPS.mapNotNull { (g, title) ->
+            vm.watches.filter { it.str("group") == g }.takeIf { it.isNotEmpty() }?.let { title to it }
+        }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-        for ((g, title) in WATCH_GROUPS) {
-            val rows = vm.watches.filter { it.str("group") == g }
-            if (rows.isEmpty()) continue
+        for ((title, rows) in watchGroups) {
             GroupTitle(title, LocalExtraText3)
             for ((i, w) in rows.withIndex()) WatchRow(w, i, rows.size) { menu = w }
         }
@@ -543,7 +549,7 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
 private sealed interface FileRow {
     data class Day(val label: String, val key: String) : FileRow
     data class Pics(val names: List<String>, val key: String) : FileRow
-    data class Doc(val item: JSONObject, val key: String) : FileRow
+    data class Doc(val ref: FileRef, val from: String, val expired: Boolean, val key: String) : FileRow
 }
 
 @Composable
@@ -566,7 +572,8 @@ fun FilesTab(vm: Seimei) {
                     add(FileRow.Pics(row.map { it.str("file") }, "pics:$dayKey:$idx"))
                 }
                 files.forEachIndexed { idx, f ->
-                    add(FileRow.Doc(f, "doc:$dayKey:$idx:${f.str("file")}:${f.optDouble("t")}"))
+                    val ref = FileRef(f.str("file"), f.str("name"), f.optLong("bytes"), f.str("kind"))
+                    add(FileRow.Doc(ref, f.str("from"), expired(f.optDouble("t")), "doc:$dayKey:$idx:${ref.id}:${f.optDouble("t")}"))
                 }
             }
         }
@@ -577,13 +584,17 @@ fun FilesTab(vm: Seimei) {
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(rows, key = {
-            when (it) {
-                is FileRow.Day -> it.key
-                is FileRow.Pics -> it.key
-                is FileRow.Doc -> it.key
-            }
-        }) { entry ->
+        items(
+            rows,
+            key = {
+                when (it) {
+                    is FileRow.Day -> it.key
+                    is FileRow.Pics -> it.key
+                    is FileRow.Doc -> it.key
+                }
+            },
+            contentType = { it::class },
+        ) { entry ->
             when (entry) {
                 is FileRow.Day -> Text(entry.label, Modifier.padding(top = 16.dp, bottom = 4.dp), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                     color = LocalExtra.current.text2)
@@ -597,11 +608,9 @@ fun FilesTab(vm: Seimei) {
                     repeat(3 - entry.names.size) { Spacer(Modifier.weight(1f)) }
                 }
                 is FileRow.Doc -> {
-                    val f = entry.item
                     Column {
-                        FileChip(vm, FileRef(f.str("file"), f.str("name"), f.optLong("bytes"), f.str("kind")), Modifier.fillMaxWidth(), expired = expired(f.optDouble("t")))
-                        val from = f.str("from")
-                        if (from.isNotEmpty()) Text(from, Modifier.padding(start = 12.dp, top = 2.dp), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
+                        FileChip(vm, entry.ref, Modifier.fillMaxWidth(), expired = entry.expired)
+                        if (entry.from.isNotEmpty()) Text(entry.from, Modifier.padding(start = 12.dp, top = 2.dp), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
                     }
                 }
             }

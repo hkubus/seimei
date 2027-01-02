@@ -718,10 +718,8 @@ fun AgentPage(vm: Seimei, pg: Page) {
     BackHandler(enabled = pg.details) { pg.details = false }
     val gesture = predictiveBack(!pg.details) { vm.closePage() }
     val cs = MaterialTheme.colorScheme
-    val a = when (pg.kind) {
-        "worker" -> fromWorker(pg.row)
-        else -> fromSession(pg.row, vm.seen)
-    }
+    val a = if (pg.kind == "worker") remember(pg.row) { fromWorker(pg.row) }
+        else remember(pg.row, vm.seen) { fromSession(pg.row, vm.seen) }
     var zoom by remember { mutableStateOf<String?>(null) }
     var confirmHandoff by remember { mutableStateOf(false) }
     if (confirmHandoff) {
@@ -824,14 +822,14 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     // A short log sits on the composer, as a chat does
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
                 ) {
-                    pg.ask?.let { ask -> item("ask-${ask.str("tool_id")}") { QuestionCard(vm, pg, ask) } }
-                    if (pg.kind == "worker" && pg.row.str("state") == "asking" && pg.row.str("question").isNotEmpty()) item("wask") {
+                    pg.ask?.let { ask -> item("ask-${ask.str("tool_id")}", contentType = "ask") { QuestionCard(vm, pg, ask) } }
+                    if (pg.kind == "worker" && pg.row.str("state") == "asking" && pg.row.str("question").isNotEmpty()) item("wask", contentType = "ask") {
                         QuestionCard(vm, pg, JSONObject().put("text", pg.row.str("question")))
                     }
-                    if (liveActive) item("live") { Md(pg.liveText, live = true) }
-                    items(pg.sent.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
-                    items(rows, key = { it.key }, contentType = { it::class }) { Row(it, vm, pg.live) { f -> zoom = f } }
-                    if (rows.isEmpty() && pg.sent.isEmpty() && !liveActive) item("empty") { NotePill("Nothing yet", "") }
+                    if (liveActive) item("live", contentType = "live") { Md(pg.liveText, live = true) }
+                    items(pg.sent.asReversed(), key = { "p" + it.cid }, contentType = { "pending" }) { PendingMsg(it, vm) }
+                    items(rows, key = { it.key }, contentType = ::itemContentType) { Row(it, vm, pg.live) { f -> zoom = f } }
+                    if (rows.isEmpty() && pg.sent.isEmpty() && !liveActive) item("empty", contentType = "empty") { NotePill("Nothing yet", "") }
                 }
                 if (!follow) {
                     Row(
@@ -960,74 +958,99 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
             }
         }
         Row(verticalAlignment = Alignment.Bottom) {
-            val name = if (a.name.length > 22) a.name.take(21).trim() + "…" else a.name
-            val x = LocalTokens.current
-            val asking = pg.ask != null || (pg.kind == "worker" && pg.row.str("state") == "asking")
-            val d = vm.dictation
-            // The 52 pill of the chat's composer, the attach button inside it
-            if (d.state == Dictation.State.RECORDING && d.target == pg.chatKey) RecordingBar(d, pg.draft, Modifier.weight(1f))
-            else Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(cs.surfaceContainerHigh),
-                verticalAlignment = Alignment.Bottom) {
-                Box(Modifier.padding(start = 4.dp, bottom = 2.dp)) {
-                    IconButton({ menu = true }, Modifier.size(48.dp), enabled = why == null) {
-                        Icon(Icons.attach, "Attach photos or files", Modifier.size(22.dp), tint = x.text3)
-                    }
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text("Photos") }, {
-                            menu = false
-                            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }, leadingIcon = { Icon(Icons.photo, null) })
-                        DropdownMenuItem({ Text("Files") }, {
-                            menu = false
-                            pickFiles.launch(arrayOf("*/*"))
-                        }, leadingIcon = { Icon(Icons.doc, null) })
-                    }
-                }
-                val hint = when {
-                    why != null -> "Can't reply from here right now"
-                    asking -> "Your answer"
-                    else -> "Message $name"
-                }
-                DraftField(pg.draft, { pg.draft = it }, hint, pg.chatKey, d,
-                    Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
-                    maxLines = 6, enabled = why == null,
-                    onReceiveContent = { uris, mime, hold -> vm.pageAttach(uris, mime, hold) })
-                if (vm.asrOn) MicSlot(d, pg.chatKey, enabled = why == null) { vm.asrHint(pg.chatKey, pg.draft) }
-            }
+            PageDraftPill(vm, pg, a, why, menu, { menu = it }, {
+                menu = false
+                pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }, {
+                menu = false
+                pickFiles.launch(arrayOf("*/*"))
+            }, Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
-            val typing = pg.draft.isNotBlank() || pg.files.isNotEmpty()
-            // Asking: the answer goes through Send; Stop is in the details sheet.
-            val runs = when (pg.kind) {
-                "thread" -> pg.row.str("state") in setOf("running", "starting")
-                "worker" -> pg.row.str("state") in ACTIVE && pg.row.str("state") != "asking"
-                "session" -> sessionStoppable(pg)
-                else -> false
+            PageActionButton(vm, pg, why)
+        }
+    }
+}
+
+@Composable
+private fun PageDraftPill(
+    vm: Seimei,
+    pg: Page,
+    a: Agent,
+    why: String?,
+    menu: Boolean,
+    onMenu: (Boolean) -> Unit,
+    onPickPhotos: () -> Unit,
+    onPickFiles: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalTokens.current
+    val name = if (a.name.length > 22) a.name.take(21).trim() + "…" else a.name
+    val asking = pg.ask != null || (pg.kind == "worker" && pg.row.str("state") == "asking")
+    val d = vm.dictation
+    // The 52 pill of the chat's composer, the attach button inside it
+    if (d.state == Dictation.State.RECORDING && d.target == pg.chatKey) {
+        RecordingBar(d, pg.draft, modifier)
+        return
+    }
+    Row(modifier.heightIn(min = 52.dp).clip(RoundedCornerShape(26.dp)).background(cs.surfaceContainerHigh),
+        verticalAlignment = Alignment.Bottom) {
+        Box(Modifier.padding(start = 4.dp, bottom = 2.dp)) {
+            IconButton({ onMenu(true) }, Modifier.size(48.dp), enabled = why == null) {
+                Icon(Icons.attach, "Attach photos or files", Modifier.size(22.dp), tint = x.text3)
             }
-            LaunchedEffect(runs) { if (!runs) pg.stopping = false }
-            LaunchedEffect(pg.stopping) {
-                if (pg.stopping) {
-                    delay(3000)
-                    pg.stopping = false
-                }
+            DropdownMenu(menu, { onMenu(false) }) {
+                DropdownMenuItem({ Text("Photos") }, onPickPhotos, leadingIcon = { Icon(Icons.photo, null) })
+                DropdownMenuItem({ Text("Files") }, onPickFiles, leadingIcon = { Icon(Icons.doc, null) })
             }
-            if (runs && !typing) {
-                // The square Stop: 16 corners on primary-container
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                    .background(if (pg.stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
-                    .clickable(enabled = !pg.stopping, onClickLabel = if (pg.stopping) "Stopping" else "Stop") {
-                        pg.stopping = true
-                        vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
-                    }
-                    .semantics { contentDescription = if (pg.stopping) "Stopping" else "Stop" },
-                    contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(14.dp).clip(RoundedCornerShape(4.dp))
-                        .background(if (pg.stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
-                }
-            } else {
-                FilledIconButton(vm::pageSend, Modifier.size(52.dp), enabled = typing && why == null) {
-                    Icon(Icons.send, "Send", Modifier.size(20.dp))
-                }
+        }
+        val hint = when {
+            why != null -> "Can't reply from here right now"
+            asking -> "Your answer"
+            else -> "Message $name"
+        }
+        DraftField(pg.draft, { pg.draft = it }, hint, pg.chatKey, d,
+            Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
+            maxLines = 6, enabled = why == null,
+            onReceiveContent = { uris, mime, hold -> vm.pageAttach(uris, mime, hold) })
+        if (vm.asrOn) MicSlot(d, pg.chatKey, enabled = why == null) { vm.asrHint(pg.chatKey, pg.draft) }
+    }
+}
+
+@Composable
+private fun PageActionButton(vm: Seimei, pg: Page, why: String?) {
+    val cs = MaterialTheme.colorScheme
+    val typing by remember(pg) { derivedStateOf { pg.draft.isNotBlank() || pg.files.isNotEmpty() } }
+    // Asking: the answer goes through Send; Stop is in the details sheet.
+    val runs = when (pg.kind) {
+        "thread" -> pg.row.str("state") in setOf("running", "starting")
+        "worker" -> pg.row.str("state") in ACTIVE && pg.row.str("state") != "asking"
+        "session" -> sessionStoppable(pg)
+        else -> false
+    }
+    LaunchedEffect(runs) { if (!runs) pg.stopping = false }
+    LaunchedEffect(pg.stopping) {
+        if (pg.stopping) {
+            delay(3000)
+            pg.stopping = false
+        }
+    }
+    if (runs && !typing) {
+        // The square Stop: 16 corners on primary-container
+        Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
+            .background(if (pg.stopping) cs.onSurface.copy(alpha = .12f) else cs.primaryContainer)
+            .clickable(enabled = !pg.stopping, onClickLabel = if (pg.stopping) "Stopping" else "Stop") {
+                pg.stopping = true
+                vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
             }
+            .semantics { contentDescription = if (pg.stopping) "Stopping" else "Stop" },
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(14.dp).clip(RoundedCornerShape(4.dp))
+                .background(if (pg.stopping) cs.onSurface.copy(alpha = .38f) else cs.onPrimaryContainer))
+        }
+    } else {
+        FilledIconButton(vm::pageSend, Modifier.size(52.dp), enabled = typing && why == null) {
+            Icon(Icons.send, "Send", Modifier.size(20.dp))
         }
     }
 }

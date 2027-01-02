@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -31,9 +30,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -118,28 +119,24 @@ private fun MathExpr(
                 modifier = if (pad > 0.dp) Modifier.padding(horizontal = pad) else Modifier,
             )
         }
-        is MathNode.Frac -> Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.width(IntrinsicSize.Max).padding(horizontal = 3.dp),
-        ) {
+        is MathNode.Frac -> {
             val sub = (s * 0.86f).coerceAtLeast(10f)
-            Box(Modifier.padding(horizontal = 3.dp, vertical = 1.dp)) {
-                MathExpr(node.num, sub, color, bold, forceItalic, mono)
-            }
-            if (node.bar) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 2.dp)
-                        .height(1.dp)
-                        .background(color.copy(alpha = 0.85f)),
-                )
-            } else {
-                Spacer(Modifier.height(3.dp))
-            }
-            Box(Modifier.padding(horizontal = 3.dp, vertical = 1.dp)) {
-                MathExpr(node.den, sub, color, bold, forceItalic, mono)
-            }
+            // Single-pass layout matches bar width to max(num, den) without O(2^d) IntrinsicSize.
+            MathFracLayout(
+                bar = node.bar,
+                barColor = color.copy(alpha = 0.85f),
+                modifier = Modifier.padding(horizontal = 3.dp),
+                num = {
+                    Box(Modifier.padding(horizontal = 3.dp, vertical = 1.dp)) {
+                        MathExpr(node.num, sub, color, bold, forceItalic, mono)
+                    }
+                },
+                den = {
+                    Box(Modifier.padding(horizontal = 3.dp, vertical = 1.dp)) {
+                        MathExpr(node.den, sub, color, bold, forceItalic, mono)
+                    }
+                },
+            )
         }
         is MathNode.Sqrt -> {
             val path = remember { Path() }
@@ -208,36 +205,26 @@ private fun MathExpr(
                 }
             }
         }
-        is MathNode.Delim -> Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.height(IntrinsicSize.Min),
+        is MathNode.Delim -> MathDelimLayout(
+            left = if (node.left.isNotEmpty()) ({ StretchyDelim(node.left, s, color) }) else null,
+            right = if (node.right.isNotEmpty()) ({ StretchyDelim(node.right, s, color) }) else null,
         ) {
-            if (node.left.isNotEmpty()) StretchyDelim(node.left, s, color)
             Box(Modifier.padding(horizontal = 1.dp)) {
                 MathExpr(node.body, s, color, bold, forceItalic, mono)
             }
-            if (node.right.isNotEmpty()) StretchyDelim(node.right, s, color)
         }
-        is MathNode.Accent -> Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.width(IntrinsicSize.Max).padding(horizontal = 1.dp),
-        ) {
-            if (!node.under) {
-                if (node.mark == "¯") {
-                    Box(Modifier.fillMaxWidth().padding(bottom = 1.dp).height(1.dp).background(color.copy(alpha = 0.85f)))
-                } else {
-                    Text(node.mark, color = color, fontSize = (s * 0.72f).sp, lineHeight = (s * 0.72f).sp, fontFamily = family, softWrap = false)
-                }
-            }
-            MathExpr(node.body, s, color, bold, forceItalic, mono)
-            if (node.under) {
-                if (node.mark == "_") {
-                    Box(Modifier.fillMaxWidth().padding(top = 1.dp).height(1.dp).background(color.copy(alpha = 0.85f)))
-                } else {
-                    Text(node.mark, color = color, fontSize = (s * 0.72f).sp, lineHeight = (s * 0.72f).sp, fontFamily = family, softWrap = false)
-                }
-            }
-        }
+        is MathNode.Accent -> MathAccentLayout(
+            under = node.under,
+            isBar = (!node.under && node.mark == "¯") || (node.under && node.mark == "_"),
+            barColor = color.copy(alpha = 0.85f),
+            modifier = Modifier.padding(horizontal = 1.dp),
+            mark = {
+                Text(node.mark, color = color, fontSize = (s * 0.72f).sp, lineHeight = (s * 0.72f).sp, fontFamily = family, softWrap = false)
+            },
+            body = {
+                MathExpr(node.body, s, color, bold, forceItalic, mono)
+            },
+        )
         is MathNode.Styled -> MathExpr(
             node.body,
             s,
@@ -246,11 +233,11 @@ private fun MathExpr(
             forceItalic = forceItalic || node.italic,
             mono = mono || node.mono,
         )
-        is MathNode.Matrix -> Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.height(IntrinsicSize.Min).padding(horizontal = 2.dp),
+        is MathNode.Matrix -> MathDelimLayout(
+            modifier = Modifier.padding(horizontal = 2.dp),
+            left = if (node.left.isNotEmpty()) ({ StretchyDelim(node.left, s, color) }) else null,
+            right = if (node.right.isNotEmpty()) ({ StretchyDelim(node.right, s, color) }) else null,
         ) {
-            if (node.left.isNotEmpty()) StretchyDelim(node.left, s, color)
             Column(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -264,7 +251,109 @@ private fun MathExpr(
                     }
                 }
             }
-            if (node.right.isNotEmpty()) StretchyDelim(node.right, s, color)
+        }
+    }
+}
+
+@Composable
+private fun MathFracLayout(
+    bar: Boolean,
+    barColor: Color,
+    modifier: Modifier = Modifier,
+    num: @Composable () -> Unit,
+    den: @Composable () -> Unit,
+) {
+    Layout(
+        content = {
+            num()
+            den()
+            if (bar) Box(Modifier.height(1.dp).background(barColor))
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val numP = measurables[0].measure(loose)
+        val denP = measurables[1].measure(loose)
+        val w = maxOf(numP.width, denP.width)
+        val barPad = 2.dp.roundToPx()
+        val gap = 3.dp.roundToPx()
+        val barP = if (bar) measurables[2].measure(Constraints.fixedWidth(w)) else null
+        val midH = if (barP != null) barPad + barP.height + barPad else gap
+        val h = numP.height + midH + denP.height
+        layout(w, h) {
+            numP.placeRelative((w - numP.width) / 2, 0)
+            barP?.placeRelative(0, numP.height + barPad)
+            denP.placeRelative((w - denP.width) / 2, numP.height + midH)
+        }
+    }
+}
+
+@Composable
+private fun MathAccentLayout(
+    under: Boolean,
+    isBar: Boolean,
+    barColor: Color,
+    modifier: Modifier = Modifier,
+    mark: @Composable () -> Unit,
+    body: @Composable () -> Unit,
+) {
+    Layout(
+        content = {
+            body()
+            if (isBar) Box(Modifier.height(1.dp).background(barColor)) else mark()
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val bodyP = measurables[0].measure(loose)
+        val markP = if (isBar) measurables[1].measure(Constraints.fixedWidth(bodyP.width)) else measurables[1].measure(loose)
+        val gap = if (isBar) 1.dp.roundToPx() else 0
+        val w = maxOf(bodyP.width, markP.width)
+        val h = bodyP.height + markP.height + gap
+        layout(w, h) {
+            if (!under) {
+                markP.placeRelative((w - markP.width) / 2, 0)
+                bodyP.placeRelative((w - bodyP.width) / 2, markP.height + gap)
+            } else {
+                bodyP.placeRelative((w - bodyP.width) / 2, 0)
+                markP.placeRelative((w - markP.width) / 2, bodyP.height + gap)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MathDelimLayout(
+    modifier: Modifier = Modifier,
+    left: (@Composable () -> Unit)? = null,
+    right: (@Composable () -> Unit)? = null,
+    body: @Composable () -> Unit,
+) {
+    Layout(
+        content = {
+            body()
+            if (left != null) left()
+            if (right != null) right()
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val bodyP = measurables[0].measure(loose)
+        val delimConstraints = Constraints(minWidth = 0, maxWidth = loose.maxWidth, minHeight = 0, maxHeight = bodyP.height)
+        var idx = 1
+        val leftP = if (left != null) measurables[idx++].measure(delimConstraints) else null
+        val rightP = if (right != null) measurables[idx].measure(delimConstraints) else null
+        val w = (leftP?.width ?: 0) + bodyP.width + (rightP?.width ?: 0)
+        val h = maxOf(bodyP.height, leftP?.height ?: 0, rightP?.height ?: 0)
+        layout(w, h) {
+            var x = 0
+            leftP?.let {
+                it.placeRelative(x, (h - it.height) / 2)
+                x += it.width
+            }
+            bodyP.placeRelative(x, (h - bodyP.height) / 2)
+            x += bodyP.width
+            rightP?.placeRelative(x, (h - rightP.height) / 2)
         }
     }
 }
