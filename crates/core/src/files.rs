@@ -15,9 +15,15 @@ pub const MAX_BYTES: usize = 20 << 20;
 /// What the model accepts per image; bigger uploads are refused (the page shrinks photos first).
 pub const MAX_MODEL_BYTES: usize = 5 << 20;
 const THUMB: u32 = 1280;
+/// Smaller WebP thumbnail for dense gallery grids (`?w=grid`).
+const GRID_THUMB: u32 = 384;
 /// An original this small is its own thumbnail.
 const THUMB_MIN_BYTES: u64 = 300 << 10;
-const MAX_PIXELS: u64 = 100_000_000;
+/// Reject decompression bombs above 25 MP while still handling normal phone photos.
+const MAX_PIXELS: u64 = 25_000_000;
+const MAX_DECODE_SIDE: u32 = 16_384;
+const MAX_DECODE_ALLOC: u64 = 128 << 20;
+const SIZES_IDLE: Duration = Duration::from_secs(120);
 const VIDEO_MAX_SIDE: u32 = 1280;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -56,6 +62,7 @@ pub struct Files {
     thumbs: PathBuf,
     videos: PathBuf,
     sizes: Mutex<HashMap<String, Option<[u32; 2]>>>,
+    sizes_used: Mutex<Option<Instant>>,
 }
 
 impl Files {
@@ -64,7 +71,7 @@ impl Files {
         let thumbs = dir.join("thumbs");
         let videos = dir.join("video");
         let _ = std::fs::create_dir_all(&thumbs);
-        Files { dir, thumbs, videos, sizes: Mutex::new(HashMap::new()) }
+        Files { dir, thumbs, videos, sizes: Mutex::new(HashMap::new()), sizes_used: Mutex::new(None) }
     }
 
     /// Whether the bytes are an image it stores; its media type.
@@ -93,6 +100,7 @@ impl Files {
     /// [width, height] of a stored image (only its header is read), so pages can reserve its space. Only stored files are cached.
     pub fn dims(&self, name: &str) -> Option<[u32; 2]> {
         if let Some(d) = self.sizes.lock().unwrap().get(name) {
+            *self.sizes_used.lock().unwrap() = Some(Instant::now());
             return *d;
         }
         let d = imagesize::size(self.path(name)?).ok().map(|s| [s.width as u32, s.height as u32]);
@@ -101,14 +109,22 @@ impl Files {
             sizes.clear();
         }
         sizes.insert(name.into(), d);
+        *self.sizes_used.lock().unwrap() = Some(Instant::now());
         d
     }
 
-    /// Drops cached image dimensions when idle so long-running servers do not hold stale entries.
-    pub fn evict_idle(&self) {
+    /// Drops cached image dimensions after two idle minutes; returns true if any entries were evicted.
+    pub fn evict_idle(&self) -> bool {
+        let mut used = self.sizes_used.lock().unwrap();
+        if used.is_none_or(|t| t.elapsed() < SIZES_IDLE) {
+            return false;
+        }
         let mut sizes = self.sizes.lock().unwrap();
+        let had = !sizes.is_empty();
         sizes.clear();
         sizes.shrink_to_fit();
+        *used = None;
+        had
     }
 
     /// A cached MP4 copy of an animated GIF so video-capable models can inspect every frame.
@@ -131,7 +147,7 @@ impl Files {
         if size <= THUMB_MIN_BYTES {
             return Some(src);
         }
-        match make_thumb(&src, &out, name.ends_with(".webp")) {
+        match make_thumb(&src, &out, THUMB, name.ends_with(".webp")) {
             Some(()) if std::fs::metadata(&out).map(|m| m.len() < size).unwrap_or(false) => Some(out),
             Some(()) => {
                 // A thumbnail that came out bigger than the original is no use.
@@ -141,19 +157,52 @@ impl Files {
             None => Some(src),
         }
     }
+
+    /// A grid-sized picture (384 px on the long side): a cached WebP, or the original when already small, animated, or over pixel limits.
+    pub fn grid_thumb(&self, name: &str) -> Option<PathBuf> {
+        let src = self.path(name)?;
+        let stem = name.split('.').next().unwrap_or("");
+        let out = self.thumbs.join(format!("{stem}-{GRID_THUMB}.webp"));
+        if out.is_file() {
+            return Some(out);
+        }
+        if let Ok(s) = imagesize::size(&src)
+            && (s.width.max(s.height) as u64) <= u64::from(GRID_THUMB)
+        {
+            return Some(src);
+        }
+        match make_thumb(&src, &out, GRID_THUMB, name.ends_with(".webp")) {
+            Some(()) => Some(out),
+            None => Some(src),
+        }
+    }
 }
 
-/// None when the original should be shown as is (animated, small enough, unreadable).
-fn make_thumb(src: &Path, out: &Path, is_webp: bool) -> Option<()> {
+/// None when the original should be shown as is (animated, small enough, over limits, or unreadable).
+fn make_thumb(src: &Path, out: &Path, max_side: u32, is_webp: bool) -> Option<()> {
     let data = std::fs::read(src).ok()?;
     let (w, h) = imagesize::blob_size(&data).ok().map(|s| (s.width as u64, s.height as u64))?;
-    if w.saturating_mul(h) > MAX_PIXELS || animated(&data) || (w.max(h) <= THUMB as u64 && is_webp) {
+    if w == 0
+        || h == 0
+        || w.saturating_mul(h) > MAX_PIXELS
+        || animated(&data)
+        || (w.max(h) <= u64::from(max_side) && is_webp)
+    {
         return None;
     }
-    let img = image::load_from_memory(&data).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format().ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     drop(data);
-    let img =
-        if w.max(h) > THUMB as u64 { img.resize(THUMB, THUMB, image::imageops::FilterType::Lanczos3) } else { img };
+    let img = if w.max(h) > u64::from(max_side) {
+        img.resize(max_side, max_side, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
     let img = if img.color().has_alpha() {
         image::DynamicImage::ImageRgba8(img.to_rgba8())
     } else {
@@ -398,9 +447,53 @@ pub(crate) mod tests {
         assert_eq!((s.width, s.height), (1280, 960));
         assert_eq!(f.thumb(&name).unwrap(), t, "cached");
         assert!(f.path("../x.png").is_none() && f.path("0123.png").is_none());
-        assert!(f.dims("../x.png").is_none() && f.dims("0123.png").is_none());
+        assert_eq!(f.dims("../x.png"), None);
+        assert_eq!(f.dims("0123.png"), None);
         assert_eq!(f.sizes.lock().unwrap().len(), 1, "only stored files are cached");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn grid_thumb_resizes_to_384_and_rejects_decompression_bomb_pixels() {
+        let dir = std::env::temp_dir().join(format!("seimei-files-grid-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = Files::new(&dir);
+
+        // Even a small compressed 1200x900 PNG (< THUMB_MIN_BYTES) gets a 384px grid thumbnail.
+        let img = image::RgbImage::from_pixel(1200, 900, image::Rgb([40, 120, 200]));
+        let mut png = vec![];
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!((png.len() as u64) < THUMB_MIN_BYTES);
+        let (name, _) = f.save(&png).unwrap();
+        let grid = f.grid_thumb(&name).unwrap();
+        assert!(grid.to_string_lossy().ends_with("-384.webp"), "{grid:?}");
+        let s = imagesize::size(&grid).unwrap();
+        assert_eq!((s.width, s.height), (384, 288));
+        assert_eq!(f.grid_thumb(&name).unwrap(), grid, "cached grid thumb");
+
+        // An image already <= 384px keeps its original file without re-encoding.
+        let small = image::RgbImage::from_pixel(320, 240, image::Rgb([10, 20, 30]));
+        let mut small_png = vec![];
+        small.write_to(&mut std::io::Cursor::new(&mut small_png), image::ImageFormat::Png).unwrap();
+        let (small_name, _) = f.save(&small_png).unwrap();
+        assert_eq!(f.grid_thumb(&small_name).unwrap(), f.path(&small_name).unwrap());
+
+        // Minimal PNG header declaring 6000x5000 (30 MP > 25 MP MAX_PIXELS): rejected before decode.
+        let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&6000u32.to_be_bytes());
+        bomb.extend_from_slice(&5000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bomb.extend_from_slice(&[0u8; 4]);
+        let (bomb_name, _) = f.save(&bomb).unwrap();
+        let bomb_src = f.path(&bomb_name).unwrap();
+        let bomb_out = f.thumbs.join("bomb-384.webp");
+        assert!(make_thumb(&bomb_src, &bomb_out, GRID_THUMB, false).is_none());
+        assert!(!bomb_out.exists());
+        assert_eq!(f.grid_thumb(&bomb_name).unwrap(), bomb_src);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
