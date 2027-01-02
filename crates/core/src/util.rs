@@ -118,30 +118,53 @@ pub fn write_json(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
     write_file(path, &serde_json::to_vec_pretty(data)?)
 }
 
-/// Atomic compact JSON write, 600, streamed through a 64 KiB buffer for large cache files.
-pub(crate) fn write_json_compact(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+struct CountingWriter<W> {
+    inner: W,
+    written: usize,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Atomic compact JSON write, 600, streamed through a 64 KiB buffer; returns bytes written.
+fn write_json_compact_counting(path: &Path, data: &impl Serialize) -> std::io::Result<usize> {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
-    let wrote = (|| -> std::io::Result<()> {
+    let wrote = (|| -> std::io::Result<usize> {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        let mut w = CountingWriter { inner: std::io::BufWriter::with_capacity(64 * 1024, f), written: 0 };
         serde_json::to_writer(&mut w, data).map_err(std::io::Error::other)?;
         w.flush()?;
-        let f = w.into_inner().map_err(|e| e.into_error())?;
+        let written = w.written;
+        let f = w.inner.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(written)
     })();
     if wrote.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     wrote
+}
+
+/// Atomic compact JSON write, 600, streamed through a 64 KiB buffer for large cache files.
+pub(crate) fn write_json_compact(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+    write_json_compact_counting(path, data).map(|_| ())
 }
 
 fn write_compact_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -183,11 +206,31 @@ struct SaverInner {
     path: PathBuf,
     state: std::sync::Mutex<SaverState>,
     write_lock: std::sync::Mutex<()>,
+    last_len: std::sync::atomic::AtomicUsize,
+}
+
+type SaveFn = Box<dyn FnOnce(&Path) -> std::io::Result<usize> + Send>;
+
+enum PendingSave {
+    Bytes(Vec<u8>),
+    Deferred(SaveFn),
+}
+
+impl PendingSave {
+    fn write(self, path: &Path) -> std::io::Result<usize> {
+        match self {
+            PendingSave::Bytes(bytes) => {
+                write_compact_bytes(path, &bytes)?;
+                Ok(bytes.len())
+            }
+            PendingSave::Deferred(write_fn) => write_fn(path),
+        }
+    }
 }
 
 #[derive(Default)]
 struct SaverState {
-    pending: Option<(u64, Vec<u8>)>,
+    pending: Option<(u64, PendingSave)>,
     generation: u64,
     scheduled: bool,
 }
@@ -209,6 +252,8 @@ impl SaverInner {
         }
         if let Err(e) = write_compact_bytes(&self.path, bytes) {
             eprintln!("seimei: saving {}: {e}", self.path.display());
+        } else {
+            self.last_len.store(bytes.len(), std::sync::atomic::Ordering::Relaxed);
         }
         true
     }
@@ -226,43 +271,67 @@ impl SaverInner {
                 }
             }
         };
-        let (generation, bytes) = item;
-        if self.lock_state().generation == generation
-            && let Err(e) = write_compact_bytes(&self.path, &bytes)
-        {
-            eprintln!("seimei: saving {}: {e}", self.path.display());
+        let (generation, pending) = item;
+        if self.lock_state().generation == generation {
+            match pending.write(&self.path) {
+                Ok(len) => self.last_len.store(len, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => eprintln!("seimei: saving {}: {e}", self.path.display()),
+            }
         }
         true
     }
 
-    /// Synchronously write any pending bytes while waiting for an in-flight write to finish.
+    /// Synchronously write any pending snapshot while waiting for an in-flight write to finish.
     fn flush(&self) {
         let _wl = self.lock_write();
         let item = {
             let mut st = self.lock_state();
             st.pending.take()
         };
-        if let Some((generation, bytes)) = item
+        if let Some((generation, pending)) = item
             && self.lock_state().generation == generation
-            && let Err(e) = write_compact_bytes(&self.path, &bytes)
         {
-            eprintln!("seimei: saving {}: {e}", self.path.display());
+            match pending.write(&self.path) {
+                Ok(len) => self.last_len.store(len, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => eprintln!("seimei: saving {}: {e}", self.path.display()),
+            }
         }
     }
 }
 
 impl JsonSaver {
     pub fn new(path: &Path) -> JsonSaver {
+        let initial_len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
         JsonSaver {
             inner: std::sync::Arc::new(SaverInner {
                 path: path.into(),
                 state: std::sync::Mutex::new(SaverState::default()),
                 write_lock: std::sync::Mutex::new(()),
+                last_len: std::sync::atomic::AtomicUsize::new(initial_len),
             }),
         }
     }
 
-    pub fn save(&self, data: &impl Serialize) {
+    /// Save a borrowed value; when the file is already past `SAVE_INLINE_MAX`, defers serialization off the caller.
+    pub fn save<T: Serialize + Clone + Send + 'static>(&self, data: &T) {
+        if self.inner.last_len.load(std::sync::atomic::Ordering::Relaxed) > SAVE_INLINE_MAX {
+            let owned = data.clone();
+            self.enqueue(PendingSave::Deferred(Box::new(move |path| write_json_compact_counting(path, &owned))));
+            return;
+        }
+        self.save_small_or_grow(data);
+    }
+
+    /// Save an owned value without extra cloning; defers both serialization and disk I/O off Tokio for large state.
+    pub fn save_owned<T: Serialize + Send + 'static>(&self, data: T) {
+        if self.inner.last_len.load(std::sync::atomic::Ordering::Relaxed) > SAVE_INLINE_MAX {
+            self.enqueue(PendingSave::Deferred(Box::new(move |path| write_json_compact_counting(path, &data))));
+            return;
+        }
+        self.save_small_or_grow(&data);
+    }
+
+    fn save_small_or_grow(&self, data: &impl Serialize) {
         let bytes = match serde_json::to_vec(data) {
             Ok(b) => b,
             Err(e) => {
@@ -270,6 +339,7 @@ impl JsonSaver {
                 return;
             }
         };
+        self.inner.last_len.store(bytes.len(), std::sync::atomic::Ordering::Relaxed);
         if bytes.len() <= SAVE_INLINE_MAX {
             let generation = {
                 let mut st = self.inner.lock_state();
@@ -277,14 +347,24 @@ impl JsonSaver {
                 st.pending = None;
                 st.generation
             };
-            self.inner.write_if_current(generation, &bytes);
+            let multi = tokio::runtime::Handle::try_current()
+                .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            if multi {
+                tokio::task::block_in_place(|| self.inner.write_if_current(generation, &bytes));
+            } else {
+                self.inner.write_if_current(generation, &bytes);
+            }
             return;
         }
+        self.enqueue(PendingSave::Bytes(bytes));
+    }
+
+    fn enqueue(&self, pending: PendingSave) {
         let start = {
             let mut st = self.inner.lock_state();
             st.generation = st.generation.wrapping_add(1);
             let generation = st.generation;
-            st.pending = Some((generation, bytes));
+            st.pending = Some((generation, pending));
             if st.scheduled {
                 false
             } else {
@@ -310,7 +390,7 @@ impl JsonSaver {
         }
     }
 
-    /// Write any pending bytes now; inline saves were already persisted.
+    /// Write any pending snapshot now; inline saves were already persisted.
     pub fn flush(&self) {
         self.inner.flush();
     }
@@ -782,6 +862,77 @@ mod tests {
             saver.save(&big);
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn json_saver_defers_serialization_off_tokio_and_coalesces_bursts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Tracked {
+            calls: Arc<AtomicUsize>,
+            tid: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+            body: String,
+        }
+
+        impl Serialize for Tracked {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.tid.lock().unwrap() = Some(std::thread::current().id());
+                self.body.serialize(s)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("seimei-saver-defer-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        // Seed a file above SAVE_INLINE_MAX so JsonSaver defers serialization from the first save.
+        std::fs::write(&path, "x".repeat(SAVE_INLINE_MAX + 64)).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tid = Arc::new(std::sync::Mutex::new(None));
+        let caller_tid = std::thread::current().id();
+        let saver = JsonSaver::new(&path);
+        for i in 0..5 {
+            saver.save_owned(Tracked {
+                calls: calls.clone(),
+                tid: tid.clone(),
+                body: format!("burst-{i}-{}", "y".repeat(SAVE_INLINE_MAX + 128)),
+            });
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "large save must not serialize synchronously on Tokio");
+
+        for _ in 0..40 {
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Wait for the in-flight atomic rename to finish; flush must not trigger a second serialize.
+        saver.flush();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "superseded burst saves must skip serialization");
+        assert_ne!(*tid.lock().unwrap(), Some(caller_tid), "serialization must run on spawn_blocking");
+        let saved: String = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.starts_with("burst-4-"));
+
+        // Deferred save is flushed cleanly on Drop even if debounced timer has not fired yet.
+        let drop_calls = Arc::new(AtomicUsize::new(0));
+        let drop_tid = Arc::new(std::sync::Mutex::new(None));
+        let expected_body = format!("final-drop-{}", "z".repeat(SAVE_INLINE_MAX + 128));
+        {
+            let saver2 = JsonSaver::new(&path);
+            saver2.save_owned(Tracked {
+                calls: drop_calls.clone(),
+                tid: drop_tid.clone(),
+                body: expected_body.clone(),
+            });
+            assert_eq!(drop_calls.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(drop_calls.load(Ordering::SeqCst), 1);
+        let dropped: String = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(dropped, expected_body);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
