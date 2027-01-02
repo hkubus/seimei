@@ -184,13 +184,20 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
         })
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
-    for (s_idx, _, _) in order {
+    for (s_idx, newest, _) in order {
+        if more && floor_t.is_some_and(|ft| newest < ft) {
+            continue;
+        }
         let src = &sources[s_idx];
         src.log.for_each_line_rev(|line| {
             if let Some(ft) = floor_t
                 && raw_t(line).is_some_and(|t| t < ft)
+                && serde_json::from_slice::<TimeRow>(line).is_ok_and(|r| r.t < ft)
             {
-                // One line below the page floor ends the reverse scan; only a real hit sets more.
+                if more {
+                    return false;
+                }
+                // Below the floor while more is still false: look for a genuine older hit before stopping.
                 let candidate = raw_words.is_empty()
                     || memchr::memmem::find(line, b"\\u").is_some()
                     || raw_words.iter().all(|w| contains_ascii_ci(line, w));
@@ -202,9 +209,10 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
                     let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
                     if text.filter(|s| !s.is_empty()).is_some_and(|text| matches_all(&text, &words, all_ascii)) {
                         more = true;
+                        return false;
                     }
                 }
-                return false;
+                return true;
             }
             if !raw_words.is_empty() && memchr::memmem::find(line, b"\\u").is_none() {
                 for &w in &raw_words {
@@ -218,13 +226,17 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
                 return true;
             }
             if floor_t.is_some_and(|ft| row.t < ft) {
+                if more {
+                    return false;
+                }
                 if let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) {
                     let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
                     if text.filter(|s| !s.is_empty()).is_some_and(|text| matches_all(&text, &words, all_ascii)) {
                         more = true;
+                        return false;
                     }
                 }
-                return false;
+                return true;
             }
             let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) else { return true };
             let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
@@ -542,5 +554,44 @@ mod tests {
         let (page, more) = older_source.search("deal", None, 1);
         assert_eq!(ids(&page), [("chat".to_string(), 1)]);
         assert!(more, "a genuine older source hit sets more");
+    }
+
+    #[test]
+    fn non_matching_lines_below_floor_do_not_hide_older_hits() {
+        let separated = TestLogs::new(&[(
+            "chat",
+            "",
+            vec![
+                ev(1, 1.0, "user", "deal oldest"),
+                ev(2, 1.5, "user", "unrelated separator"),
+                ev(3, 2.0, "user", "deal page"),
+            ],
+        )]);
+        let (page, more) = separated.search("deal", None, 1);
+        assert_eq!(ids(&page), [("chat".to_string(), 3)]);
+        assert!(more, "a non-matching line below floor must not stop the scan");
+
+        let older_source = TestLogs::new(&[
+            ("chat", "", vec![ev(1, 5.0, "user", "deal page")]),
+            ("worker", "w1", vec![ev(1, 1.0, "assistant", "deal older"), ev(2, 2.0, "user", "non-matching newest")]),
+        ]);
+        let (page, more) = older_source.search("deal", None, 1);
+        assert_eq!(ids(&page), [("chat".to_string(), 1)]);
+        assert!(more, "an older source's non-matching newest line must not hide its older hit");
+    }
+
+    #[test]
+    fn nested_t_keys_do_not_trigger_premature_early_stop() {
+        let logs = TestLogs::new(&[
+            ("chat", "", vec![ev(1, 95.0, "user", "deal chat older"), ev(2, 110.0, "user", "deal chat newest")]),
+            (
+                "thread",
+                "t1",
+                vec![json!({"id": 1, "input": {"t": 0}, "t": 100.0, "type": "user", "text": "deal nested t"})],
+            ),
+        ]);
+        let (page, more) = logs.search("deal", None, 2);
+        assert_eq!(ids(&page), [("chat".to_string(), 2), ("thread".to_string(), 1)]);
+        assert!(more);
     }
 }
