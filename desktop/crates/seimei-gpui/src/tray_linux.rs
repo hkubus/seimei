@@ -412,7 +412,7 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
         register_with_watcher(&conn).await;
 
         let mut owner_stream = match DBusProxy::new(&conn).await {
-            Ok(proxy) => proxy.receive_name_owner_changed().await.ok(),
+            Ok(proxy) => proxy.receive_name_owner_changed_with_args(&[(0, WATCHER_NAME)]).await.ok(),
             Err(_) => None,
         };
 
