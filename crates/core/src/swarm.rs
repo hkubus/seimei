@@ -1,7 +1,9 @@
 //! Swarms: named groups of shikigami that share one goal and one message board.
 //! A swarm's state lives in swarms.json next to workers.json; a member carries its swarm id in its worker record.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -167,8 +169,12 @@ pub fn parse_mentions(text: &str, roster: &[String]) -> Vec<String> {
     out
 }
 
+/// Minimum interval between background cost refreshes triggered by swarm snapshots.
+const COST_REFRESH_COOLDOWN: u64 = 10;
+
 /// Every swarm, in swarms.json; the pool and the tools share one.
 pub struct Swarms {
+    me: Weak<Swarms>,
     path: PathBuf,
     saver: JsonSaver,
     /// Serializes snapshot-to-enqueue so an older list never overwrites a newer one.
@@ -177,6 +183,8 @@ pub struct Swarms {
     list: Mutex<Vec<Swarm>>,
     /// The pool, for the live member states in a row; set by the wiring once both exist.
     pool: OnceLock<Weak<Pool>>,
+    cost_refresh_at: AtomicU64,
+    cost_refreshing: AtomicBool,
 }
 
 impl Swarms {
@@ -185,13 +193,16 @@ impl Swarms {
         let list = crate::util::read_state(path)
             .and_then(|v| serde_json::from_value::<Vec<Swarm>>(v).ok())
             .unwrap_or_default();
-        Arc::new(Swarms {
+        Arc::new_cyclic(|me| Swarms {
+            me: me.clone(),
             path: path.into(),
             saver: JsonSaver::new(path),
             save_serial: Mutex::new(()),
             events,
             list: Mutex::new(list),
             pool: OnceLock::new(),
+            cost_refresh_at: AtomicU64::new(0),
+            cost_refreshing: AtomicBool::new(false),
         })
     }
 
@@ -206,7 +217,7 @@ impl Swarms {
     fn save(&self) {
         let _serial = self.save_serial.lock().unwrap();
         let list = self.list.lock().unwrap().clone();
-        self.saver.save(&list);
+        self.saver.save_owned(list);
     }
 
     /// Writes any debounced save now; small inline saves are already on disk.
@@ -464,11 +475,61 @@ impl Swarms {
         fresh
     }
 
+    /// Refresh cost on a blocking thread and flash swarms once fresh spend is loaded.
+    fn refresh_cost_async(&self, pool: &Pool, unloaded: bool) {
+        let Some(cost) = pool.cost.get().cloned() else { return };
+        let now_s = now() as u64;
+        let last = self.cost_refresh_at.load(Ordering::Relaxed);
+        if !unloaded && last > 0 && now_s.saturating_sub(last) < COST_REFRESH_COOLDOWN {
+            return;
+        }
+        if self.cost_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.cost_refresh_at.store(now_s.max(1), Ordering::Relaxed);
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.cost_refreshing.store(false, Ordering::Release);
+            return;
+        };
+        let me = self.me.clone();
+        rt.spawn(async move {
+            let changed = tokio::task::spawn_blocking(move || cost.refresh_changed()).await.unwrap_or(false);
+            if let Some(swarms) = me.upgrade() {
+                swarms.cost_refresh_at.store((now() as u64).max(1), Ordering::Relaxed);
+                swarms.cost_refreshing.store(false, Ordering::Release);
+                if (changed || unloaded) && swarms.events.has_subscribers() {
+                    swarms.changed();
+                }
+            }
+        });
+    }
+
     /// The list snapshot the pages get on every change, with boards for all clients.
     pub fn snapshot(&self, pool: &Pool) -> Value {
-        pool.refresh_cost_async();
-        let spend = pool.cost.get().map(|c| c.sessions(0.0, f64::INFINITY));
-        let rows: Vec<Value> = self.all().iter().map(|s| row_impl(s, pool, spend.as_ref(), true)).collect();
+        let swarms = self.all();
+        let member_snaps: Vec<Vec<MemberSnap>> = swarms.iter().map(|s| snapshot_members(s, pool)).collect();
+        let mut sids_seen: HashSet<&str> = HashSet::new();
+        let mut sids: Vec<&str> = Vec::new();
+        for group in &member_snaps {
+            for snap in group {
+                if !snap.session_id.is_empty() && sids_seen.insert(snap.session_id.as_str()) {
+                    sids.push(snap.session_id.as_str());
+                }
+            }
+        }
+        let spend = if sids.is_empty() {
+            Some(HashMap::new())
+        } else {
+            pool.cost.get().and_then(|c| c.try_sessions_for(&sids))
+        };
+        if !sids.is_empty() {
+            self.refresh_cost_async(pool, spend.is_none());
+        }
+        let rows: Vec<Value> = swarms
+            .iter()
+            .zip(member_snaps.iter())
+            .map(|(s, snaps)| row_with_snaps(s, snaps, pool, spend.as_ref(), true))
+            .collect();
         json!({"type": "swarms", "list": rows})
     }
 
@@ -497,46 +558,84 @@ impl Swarms {
     }
 }
 
+/// One-pass worker snapshot for a swarm member so `Record` is cloned once per member.
+struct MemberSnap {
+    state: String,
+    summary: String,
+    session_id: String,
+}
+
+fn snapshot_members(s: &Swarm, pool: &Pool) -> Vec<MemberSnap> {
+    s.members
+        .iter()
+        .map(|m| {
+            pool.get(&m.worker_id)
+                .map(|w| {
+                    let rec = w.rec();
+                    MemberSnap { state: rec.state, summary: rec.summary, session_id: rec.session_id }
+                })
+                .unwrap_or_else(|| MemberSnap {
+                    state: "gone".into(),
+                    summary: String::new(),
+                    session_id: String::new(),
+                })
+        })
+        .collect()
+}
+
 /// A swarm as the pages and the status action see it: its state plus the live roll-up of its members.
 pub fn row(s: &Swarm, pool: &Pool) -> Value {
-    row_impl(s, pool, None, true)
+    row_single(s, pool, true)
 }
 
 /// A swarm row without its board, for list snapshots and status summaries.
 pub fn row_summary(s: &Swarm, pool: &Pool) -> Value {
-    row_impl(s, pool, None, false)
+    row_single(s, pool, false)
 }
 
-fn row_impl(
+fn row_single(s: &Swarm, pool: &Pool, board: bool) -> Value {
+    let snaps = snapshot_members(s, pool);
+    let sids: Vec<&str> = snaps.iter().map(|m| m.session_id.as_str()).filter(|sid| !sid.is_empty()).collect();
+    let spend = if sids.is_empty() {
+        Some(HashMap::new())
+    } else {
+        let got = pool.cost.get().and_then(|c| c.try_sessions_for(&sids));
+        if got.is_none() {
+            pool.refresh_cost_async();
+        }
+        got
+    };
+    row_with_snaps(s, &snaps, pool, spend.as_ref(), board)
+}
+
+fn row_with_snaps(
     s: &Swarm,
+    snaps: &[MemberSnap],
     pool: &Pool,
-    spend: Option<&std::collections::HashMap<String, crate::cost::Spend>>,
+    spend: Option<&HashMap<String, crate::cost::Spend>>,
     board: bool,
 ) -> Value {
     let members: Vec<Value> = s
         .members
         .iter()
-        .map(|m| {
-            let w = pool.get(&m.worker_id);
-            let (state, summary) =
-                w.map(|w| (w.state(), w.rec().summary)).unwrap_or_else(|| ("gone".into(), String::new()));
+        .zip(snaps.iter())
+        .map(|(m, snap)| {
             json!({"worker_id": m.worker_id, "name": m.name, "role": m.role, "workspace": m.workspace,
-                "branch": m.branch, "state": state, "summary": summary})
+                "branch": m.branch, "state": snap.state, "summary": snap.summary})
         })
         .collect();
     let (cost, tokens) = match spend {
         Some(spend) => {
             let (mut usd, mut tokens) = (0.0, 0u64);
-            for m in &s.members {
-                let Some(w) = pool.get(&m.worker_id) else { continue };
-                if let Some(sp) = spend.get(&w.rec().session_id) {
+            for snap in snaps {
+                if let Some(sp) = spend.get(&snap.session_id) {
                     usd += sp.usd;
                     tokens += sp.input + sp.output + sp.cache_read + sp.cache_write;
                 }
             }
             (usd, tokens)
         }
-        None => pool.swarm_cost(&s.members.iter().map(|m| m.worker_id.as_str()).collect::<Vec<_>>()),
+        None => (0.0, 0),
     };
     let owner_thread_name = s.owner_thread.as_deref().and_then(|id| pool.thread_name(id));
     let mut out = json!({"id": s.id, "title": s.title, "goal": s.goal, "cwd": s.cwd, "status": s.status,
@@ -861,6 +960,108 @@ mod tests {
         let mut bad = path.as_os_str().to_owned();
         bad.push(".bad");
         assert_eq!(std::fs::read(&bad).unwrap(), b"{not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_never_blocks_on_unloaded_cost_and_flashes_after_async_refresh() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("seimei-swarm-cost-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let swarms = Swarms::open(&dir.join("swarms.json"), events.clone());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board,
+            usage,
+            approvals,
+            audit,
+            terminal: String::new(),
+            plugins,
+        };
+        // Seed a worker record with a known session_id in workers.json before opening Pool.
+        std::fs::write(
+            dir.join("workers.json"),
+            json!([{
+                "id": "w1",
+                "name": "scout-1",
+                "task": "audit",
+                "cwd": "/tmp",
+                "model": "opus",
+                "session_id": "sess-1",
+                "started": true,
+                "state": "done",
+                "created": 100.0,
+                "updated": 100.0,
+                "summary": "audited"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        swarms.set_pool(&pool);
+
+        let model = crate::cost::PRICES[0].0;
+        let ts = chrono::Utc::now().to_rfc3339();
+        let mut f = std::fs::File::create(projects.join("sess-1.jsonl")).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "timestamp": ts,
+                "sessionId": "sess-1",
+                "message": {
+                    "id": "m-1",
+                    "model": model,
+                    "usage": {"input_tokens": 1000, "output_tokens": 250}
+                }
+            })
+        )
+        .unwrap();
+        drop(f);
+        let cost = Arc::new(crate::cost::Cost::with_cache(&projects, dir.join("cost-cache.json")));
+        let _ = pool.cost.set(cost);
+
+        let s = swarms.create("demo", "goal", "/tmp", None).unwrap();
+        swarms
+            .add_member(
+                &s.id,
+                SwarmMember {
+                    worker_id: "w1".into(),
+                    name: "scout-1".into(),
+                    role: "audit".into(),
+                    workspace: "inherit".into(),
+                    branch: String::new(),
+                },
+            )
+            .unwrap();
+
+        let mut sub = events.subscribe_client();
+        let snap = swarms.snapshot(&pool);
+        assert_eq!(snap["list"][0]["tokens"], json!(0), "unloaded cost returns immediately without blocking");
+
+        // Async refresh completes on spawn_blocking and flashes updated swarms snapshot to subscribers.
+        let mut flashed_tokens = 0u64;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_millis(200), sub.recv()).await else {
+                continue;
+            };
+            if ev["type"] == "swarms"
+                && let Some(tok) = ev["list"][0]["tokens"].as_u64()
+                && tok > 0
+            {
+                flashed_tokens = tok;
+                break;
+            }
+        }
+        assert_eq!(flashed_tokens, 1250, "background cost refresh should flash updated tokens");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

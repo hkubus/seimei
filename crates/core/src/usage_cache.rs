@@ -177,6 +177,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn sig(&self) -> FileSig {
+        (self.ino, self.len, self.mtime, self.mtime_nsec)
+    }
+
     fn resolve_sid<'a>(&'a self, key: &'a str) -> &'a str {
         if key.is_empty() { &self.sid } else { key }
     }
@@ -319,6 +323,41 @@ impl Entry {
             }
         }
     }
+
+    fn add_sessions_for(&self, start: f64, end: f64, wanted: &HashSet<&str>, out: &mut HashMap<String, Spend>) {
+        if !self.sessions.is_empty()
+            && !wanted.contains(self.sid.as_str())
+            && !self.sessions.keys().any(|k| wanted.contains(k.as_str()))
+        {
+            return;
+        }
+        if start <= 0.0 && end.is_infinite() && end.is_sign_positive() {
+            for (skey, sp) in &self.older_by_session {
+                let sid = self.resolve_sid(skey);
+                if wanted.contains(sid) {
+                    out.entry(sid.to_string()).or_default().merge(sp);
+                }
+            }
+        }
+        for (hour, skey, _, sp) in &self.hourly {
+            let t = *hour as f64;
+            if start <= t && t < end {
+                let sid = self.resolve_sid(skey);
+                if wanted.contains(sid) {
+                    out.entry(sid.to_string()).or_default().merge(sp);
+                }
+            }
+        }
+        for turn in &self.recent_turns {
+            if start <= turn.t && turn.t < end {
+                let sid = self.resolve_sid(&turn.sid);
+                if wanted.contains(sid) {
+                    let (usd, _, tok) = turn.spend_cost();
+                    out.entry(sid.to_string()).or_default().add(usd, &tok);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -338,7 +377,11 @@ fn load_cache(path: &Path) -> Option<CacheFile> {
     (cache.version == CACHE_VERSION).then_some(cache)
 }
 
-fn save_cache(path: &Path, files: &HashMap<PathBuf, Entry>) -> bool {
+pub(crate) fn load_cache_files(path: &Path) -> Option<HashMap<PathBuf, Entry>> {
+    load_cache(path).map(|c| c.files)
+}
+
+pub(crate) fn save_cache(path: &Path, files: &HashMap<PathBuf, Entry>) -> bool {
     write_json_compact(path, &CacheFileRef { version: CACHE_VERSION, files }).is_ok()
 }
 
@@ -349,6 +392,7 @@ pub(crate) fn has_valid_cache(path: &Path) -> bool {
 
 pub(crate) type FileSig = (u64, u64, i64, i64);
 pub(crate) type ParseFileFn = fn(&Path, &str) -> ParsedFile;
+pub(crate) type CacheSnapshot = (PathBuf, HashMap<PathBuf, Entry>);
 
 /// Shared lazy 3-tier disk cache keyed by transcript path and `(ino, len, mtime, mtime_nsec)`.
 pub(crate) struct TranscriptCache {
@@ -386,23 +430,128 @@ impl TranscriptCache {
         self.files.as_mut().unwrap()
     }
 
-    pub(crate) fn evict_idle(&mut self) {
-        self.evict_if_idle(IDLE_EVICT);
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
-    pub(crate) fn evict_if_idle(&mut self, max_idle: Duration) {
-        let Some(ref path) = self.path else { return };
+    pub(crate) fn dedupe(&self) -> bool {
+        self.dedupe
+    }
+
+    /// Snapshot only `(path -> FileSig)` for lock-free disk diffing without cloning entries.
+    pub(crate) fn file_sigs(&self) -> Option<HashMap<PathBuf, FileSig>> {
+        self.files.as_ref().map(|files| files.iter().map(|(p, e)| (p.clone(), e.sig())).collect())
+    }
+
+    pub(crate) fn evict_idle(&mut self) -> bool {
+        self.evict_if_idle(IDLE_EVICT)
+    }
+
+    pub(crate) fn evict_if_idle(&mut self, max_idle: Duration) -> bool {
+        let Some(ref path) = self.path else { return false };
         if self.files.is_none() || self.last_used.is_some_and(|t| t.elapsed() < max_idle) {
-            return;
+            return false;
         }
         if self.dirty {
             if !save_cache(path, self.files.as_ref().unwrap()) {
-                return;
+                return false;
             }
             self.dirty = false;
         }
         self.files = None;
         self.last_used = None;
+        true
+    }
+
+    /// Merge transcript files parsed lock-free into in-memory state; returns `(changed, to_save)` for lock-free disk flush.
+    pub(crate) fn apply_parsed(
+        &mut self,
+        live_paths: &HashSet<PathBuf>,
+        parsed_changed: Vec<(PathBuf, FileSig, ParsedFile)>,
+        at: f64,
+    ) -> (bool, Option<CacheSnapshot>) {
+        let (cutoff_raw, cutoff_buckets) = (at - RETAIN_RAW, at - RETAIN_BUCKETS);
+        let (explicit_ttl, dedupe, cache_path) = (self.explicit_ttl, self.dedupe, self.path.clone());
+        let files = self.files.get_or_insert_with(HashMap::new);
+        let prev_count = files.len();
+        let changed_paths: HashSet<&Path> = parsed_changed.iter().map(|(p, _, _)| p.as_path()).collect();
+        let mut kept: HashMap<PathBuf, Entry> = HashMap::with_capacity(live_paths.len());
+        for (path, entry) in files.drain() {
+            if live_paths.contains(&path) && !changed_paths.contains(path.as_path()) {
+                kept.insert(path, entry);
+            }
+        }
+        let scanned = parsed_changed.len();
+        let mut dirty = scanned > 0 || kept.len() != prev_count;
+
+        let (mut seen_folded, mut live_best) = (HashSet::new(), HashMap::new());
+        if dedupe && !parsed_changed.is_empty() {
+            for (p, e) in &kept {
+                seen_folded.extend(e.folded_ids.iter().copied());
+                for t in &e.recent_turns {
+                    if !t.msg_id.is_empty() {
+                        live_best.insert(t.msg_id.clone(), (p.clone(), t.output));
+                    }
+                }
+            }
+        }
+
+        for (path, sig, mut parsed) in parsed_changed {
+            if dedupe {
+                parsed.turns.retain(|turn| {
+                    if turn.msg_id.is_empty() {
+                        return true;
+                    }
+                    let h = hash_id(&turn.msg_id);
+                    if seen_folded.contains(&h) {
+                        return false;
+                    }
+                    if turn.t < cutoff_raw {
+                        if live_best.contains_key(&turn.msg_id) {
+                            return false;
+                        }
+                        seen_folded.insert(h);
+                        return true;
+                    }
+                    if let Some((prev_path, prev_out)) = live_best.get(&turn.msg_id) {
+                        if *prev_out >= turn.output {
+                            return false;
+                        }
+                        if let Some(pe) = kept.get_mut(&prev_path.clone()) {
+                            pe.recent_turns.retain(|t| t.msg_id != turn.msg_id);
+                        }
+                    }
+                    live_best.insert(turn.msg_id.clone(), (path.clone(), turn.output));
+                    true
+                });
+            }
+            kept.insert(path, Entry::from_parsed(parsed, sig, cutoff_raw, cutoff_buckets, explicit_ttl, dedupe));
+        }
+
+        for entry in kept.values_mut() {
+            if entry.evict(cutoff_raw, cutoff_buckets, explicit_ttl, dedupe) {
+                dirty = true;
+            }
+        }
+        *files = kept;
+        self.last_used = Some(Instant::now());
+        #[cfg(test)]
+        {
+            self.scans += scanned;
+        }
+        let _ = scanned;
+        let to_save = if dirty || self.dirty {
+            if let Some(path) = cache_path {
+                self.dirty = false;
+                Some((path, self.files.as_ref().unwrap().clone()))
+            } else {
+                self.dirty = true;
+                None
+            }
+        } else {
+            None
+        };
+        (dirty, to_save)
     }
 
     pub(crate) fn sync(&mut self, paths: Vec<(PathBuf, String)>, parse: ParseFileFn) {
@@ -505,6 +654,24 @@ impl TranscriptCache {
             entry.add_sessions_in(start, end, &mut out);
         }
         out
+    }
+
+    /// Spend lookup for only `sids` from already-loaded RAM entries; returns None without disk I/O when unloaded.
+    pub(crate) fn try_sessions_for(&mut self, start: f64, end: f64, sids: &[&str]) -> Option<HashMap<String, Spend>> {
+        let files = self.files.as_ref()?;
+        self.last_used = Some(Instant::now());
+        let mut out = HashMap::new();
+        if sids.is_empty() {
+            return Some(out);
+        }
+        let wanted: HashSet<&str> = sids.iter().copied().filter(|s| !s.is_empty()).collect();
+        if wanted.is_empty() {
+            return Some(out);
+        }
+        for entry in files.values() {
+            entry.add_sessions_for(start, end, &wanted, &mut out);
+        }
+        Some(out)
     }
 
     pub(crate) fn session_info(&mut self, sid: &str) -> Option<SessionInfo> {
@@ -655,8 +822,8 @@ impl HarnessCache {
         }
     }
 
-    pub fn evict_idle(&mut self) {
-        self.inner.evict_idle();
+    pub fn evict_idle(&mut self) -> bool {
+        self.inner.evict_idle()
     }
 
     fn sync_root(&mut self, root: &Path) {

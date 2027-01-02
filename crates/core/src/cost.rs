@@ -2,9 +2,10 @@
 //! Reads every transcript in the harness's folder (seimei, shikigami and the user's own sessions), counts each API message once by its id (resumed sessions repeat messages) and prices it with the harness's table.
 //! Other machines on the same account are not included.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -12,7 +13,10 @@ use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::usage_cache::{BUCKET_SECS, HarnessRollup, ParsedFile, SessionInfo, TranscriptCache, collect_jsonl};
+use crate::usage_cache::{
+    BUCKET_SECS, FileSig, HarnessRollup, IDLE_EVICT, ParsedFile, SessionInfo, TranscriptCache, collect_jsonl,
+    load_cache_files, save_cache,
+};
 use crate::util::{has_bytes, now, parse_rfc3339};
 
 use crate::workers::harness::{FAST, LONG};
@@ -672,6 +676,8 @@ struct CostInner {
 pub struct Cost {
     root: PathBuf,
     state: Mutex<CostInner>,
+    /// Serializes disk scans and cache saves without holding `state` across file I/O.
+    refresh_lock: Mutex<()>,
 }
 
 impl Cost {
@@ -680,6 +686,7 @@ impl Cost {
         Cost {
             root: projects.to_path_buf(),
             state: Mutex::new(CostInner { cache: TranscriptCache::open(None, true, true), scanned: 0.0 }),
+            refresh_lock: Mutex::new(()),
         }
     }
 
@@ -689,25 +696,128 @@ impl Cost {
         Cost {
             root: projects.to_path_buf(),
             state: Mutex::new(CostInner { cache: TranscriptCache::open(Some(cache_path), true, true), scanned: 0.0 }),
+            refresh_lock: Mutex::new(()),
         }
     }
 
-    /// Drops the in-memory scan after two idle minutes once any dirty cache is saved to disk.
-    pub fn evict_idle(&self) {
-        self.state.lock().unwrap().cache.evict_idle();
+    /// Drops the in-memory scan after two idle minutes once any dirty cache is saved to disk; returns true if evicted.
+    pub fn evict_idle(&self) -> bool {
+        let Ok(_rl) = self.refresh_lock.try_lock() else { return false };
+        let to_save = {
+            let mut st = self.state.lock().unwrap();
+            let Some(path) = st.cache.path().map(Path::to_path_buf) else { return false };
+            if st.cache.files.is_none() || st.cache.last_used.is_some_and(|t| t.elapsed() < IDLE_EVICT) {
+                return false;
+            }
+            if !st.cache.dirty {
+                st.cache.files = None;
+                st.cache.last_used = None;
+                return true;
+            }
+            (path, st.cache.files.as_ref().unwrap().clone())
+        };
+        if !save_cache(&to_save.0, &to_save.1) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.cache.files.is_some() && st.cache.last_used.is_none_or(|t| t.elapsed() >= IDLE_EVICT) {
+            st.cache.dirty = false;
+            st.cache.files = None;
+            st.cache.last_used = None;
+            return true;
+        }
+        st.cache.dirty = false;
+        false
     }
 
     /// Read what the transcripts gained since the last scan, at most every few seconds. Blocking: it reads files.
     pub fn refresh(&self) {
-        let mut st = self.state.lock().unwrap();
+        let _ = self.refresh_changed();
+    }
+
+    /// Refresh transcripts with all disk I/O and parsing outside `state.lock()`; true if cache loaded or changed.
+    pub(crate) fn refresh_changed(&self) -> bool {
+        let _rl = self.refresh_lock.lock().unwrap();
         let at = now();
-        if at - st.scanned < RESCAN {
-            return;
+        let (was_unloaded, cache_path, dedupe, mut sigs) = {
+            let st = self.state.lock().unwrap();
+            let was_unloaded = st.cache.files.is_none();
+            if !was_unloaded && at - st.scanned < RESCAN {
+                return false;
+            }
+            (
+                was_unloaded,
+                st.cache.path().map(Path::to_path_buf),
+                st.cache.dedupe(),
+                st.cache.file_sigs().unwrap_or_default(),
+            )
+        };
+
+        let mut loaded_from_disk = None;
+        if was_unloaded {
+            let loaded = cache_path.as_deref().and_then(load_cache_files).unwrap_or_default();
+            sigs = loaded.iter().map(|(p, e)| (p.clone(), e.sig())).collect();
+            loaded_from_disk = Some(loaded);
         }
+
         let mut paths = vec![];
         collect_jsonl(&self.root, &mut paths);
-        st.cache.sync(paths, parse_builtin_transcript);
-        st.scanned = now();
+        let mut disk: Vec<(PathBuf, String, FileSig)> = paths
+            .into_iter()
+            .filter_map(|(path, sid)| {
+                let m = std::fs::metadata(&path).ok()?;
+                Some((path, sid, (m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
+            })
+            .collect();
+        if dedupe {
+            disk.sort_by(|a, b| (a.2.2, a.2.3).cmp(&(b.2.2, b.2.3)).then_with(|| a.0.cmp(&b.0)));
+        }
+
+        let mut live_paths = HashSet::with_capacity(disk.len());
+        let mut changed = Vec::new();
+        for (path, sid, sig) in disk {
+            live_paths.insert(path.clone());
+            if sigs.get(&path).copied() != Some(sig) {
+                changed.push((path, sid, sig));
+            }
+        }
+
+        let parsed: Vec<(PathBuf, FileSig, ParsedFile)> = changed
+            .into_iter()
+            .map(|(path, sid, sig)| {
+                let p = parse_builtin_transcript(&path, &sid);
+                (path, sig, p)
+            })
+            .collect();
+
+        let (changed_any, to_save) = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(loaded) = loaded_from_disk
+                && st.cache.files.is_none()
+            {
+                st.cache.files = Some(loaded);
+                st.cache.dirty = false;
+            }
+            let res = st.cache.apply_parsed(&live_paths, parsed, at);
+            st.scanned = now();
+            res
+        };
+
+        if let Some((path, snapshot)) = to_save
+            && !save_cache(&path, &snapshot)
+        {
+            self.state.lock().unwrap().cache.dirty = true;
+        }
+        was_unloaded || changed_any
+    }
+
+    /// Non-blocking spend lookup for `sids`; returns None if locked or unloaded without touching disk.
+    pub fn try_sessions_for(&self, sids: &[&str]) -> Option<HashMap<String, Spend>> {
+        if sids.is_empty() {
+            return Some(HashMap::new());
+        }
+        let mut st = self.state.try_lock().ok()?;
+        st.cache.try_sessions_for(0.0, f64::INFINITY, sids)
     }
 
     /// Per session id, the spend of its messages in `[start, end)`.
@@ -1580,5 +1690,50 @@ mod tests {
         let mut lg = CacheAgg::default();
         fold_turns_since(&lag, 0.0, false, &mut lg);
         assert_eq!((lg.mid_context, lg.eviction, lg.rebuilds), (0, 0, 0));
+    }
+
+    #[test]
+    fn try_sessions_for_is_non_blocking_when_locked_or_unloaded_and_filters_sids() {
+        let dir = std::env::temp_dir().join(format!("seimei-cost-try-{}", crate::util::uuid4()));
+        let projects = dir.join("projects");
+        let cache_path = dir.join("cost-cache.json");
+        std::fs::create_dir_all(&projects).unwrap();
+        let at = now();
+        let model = PRICES[0].0;
+
+        let mut f = File::create(projects.join("s1.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m1", "s-1", model, 1000, 200, at - 60.0)).unwrap();
+        drop(f);
+        let mut f = File::create(projects.join("s2.jsonl")).unwrap();
+        writeln!(f, "{}", msg_line("m2", "s-2", model, 2000, 400, at - 30.0)).unwrap();
+        drop(f);
+
+        let c = Cost::with_cache(&projects, cache_path.clone());
+        // Unloaded cache returns None immediately without loading from disk.
+        assert!(c.try_sessions_for(&["s-1"]).is_none());
+        assert!(c.state.lock().unwrap().cache.files.is_none());
+
+        // Populate cache via refresh and persist to disk.
+        assert!(c.refresh_changed());
+        let got = c.try_sessions_for(&["s-1"]).expect("loaded cache returns subset");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got["s-1"].output, 200);
+        assert!(!got.contains_key("s-2"));
+
+        // Lock contention: holding `state` causes try_sessions_for to return None immediately without blocking.
+        let guard = c.state.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(c.try_sessions_for(&["s-1"]).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        drop(guard);
+
+        // Fresh instance with existing cost-cache.json on disk still does not load synchronously on try_sessions_for.
+        let c2 = Cost::with_cache(&projects, cache_path);
+        assert!(c2.try_sessions_for(&["s-1"]).is_none());
+        assert!(c2.state.lock().unwrap().cache.files.is_none());
+        assert!(c2.refresh_changed());
+        assert_eq!(c2.try_sessions_for(&["s-2"]).unwrap()["s-2"].output, 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
