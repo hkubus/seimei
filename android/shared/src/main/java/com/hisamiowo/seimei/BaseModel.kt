@@ -24,6 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 
@@ -163,9 +164,9 @@ class Page(val kind: String, id: String) {
 
     var chat = Chat()
         internal set
+    private val rawBuf = ArrayDeque<JSONObject>()
     /** The events as they came (the last Store.PAGE_KEEP), for the copy kept on disk. */
-    var raw: List<JSONObject> = emptyList()
-        internal set
+    val raw: List<JSONObject> get() = rawBuf
     var last = 0L
         internal set
     internal val liveBuf = StringBuilder()
@@ -182,15 +183,21 @@ class Page(val kind: String, id: String) {
     private var drawn = 0
 
     private fun redraw(list: List<JSONObject>) {
-        raw = list.takeLast(Store.PAGE_KEEP)
+        rawBuf.clear()
+        val keep = if (list.size > Store.PAGE_KEEP) list.subList(list.size - Store.PAGE_KEEP, list.size) else list
+        rawBuf.addAll(keep)
         chat = Chat()
-        raw.forEach(chat::add)
-        drawn = raw.size
+        rawBuf.forEach(chat::add)
+        drawn = rawBuf.size
     }
 
-    private fun finish(added: List<JSONObject>, reset: Boolean = false): Boolean {
+    internal fun publishItems() {
+        items = chat.items.toList()
+    }
+
+    private fun finish(added: List<JSONObject>, reset: Boolean = false, deferPublish: Boolean = false): Boolean {
         // Remove a pending bubble when a matching user echo arrives (by cid or exact non-peer text/files), including after a reset catch-up.
-        val source = if (reset) raw else added
+        val source = if (reset) rawBuf else added
         for (e in source) {
             if (e.str("type") == "user" && e.str("from_worker").isEmpty() && sent.isNotEmpty()) {
                 val cid = e.str("cid")
@@ -203,22 +210,36 @@ class Page(val kind: String, id: String) {
             }
         }
         for (e in added) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
-        items = chat.items.toList()
+        if (!deferPublish) publishItems()
         return true
     }
 
     /** Adds what is new in [evs], updates streaming events with an existing id in place, or starts over on [reset]. */
-    fun take(evs: List<JSONObject>, reset: Boolean): Boolean {
+    fun take(evs: List<JSONObject>, reset: Boolean): Boolean = take(evs, reset, deferPublish = false)
+
+    internal fun take(evs: List<JSONObject>, reset: Boolean, deferPublish: Boolean): Boolean {
         if (reset) {
             last = 0L
             gapAt = 0L
             redraw(evs)
-            return finish(evs, reset = true)
+            return finish(evs, reset = true, deferPublish = deferPublish)
         }
         if (evs.isEmpty()) return false
-        val byId = HashMap<String, Int>(raw.size)
-        raw.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
-        val merged = raw.toMutableList()
+        // O(1) append fast path for single monotonic live events while below the redraw cap.
+        if (evs.size == 1 && drawn < PAGE_DRAWN_MAX) {
+            val e = evs[0]
+            val idObj = e.opt("id")
+            if (idObj is Number && idObj.toLong() > last) {
+                rawBuf.addLast(e)
+                if (rawBuf.size > Store.PAGE_KEEP) rawBuf.removeFirst()
+                chat.add(e)
+                drawn++
+                return finish(evs, reset = false, deferPublish = deferPublish)
+            }
+        }
+        val byId = HashMap<String, Int>(rawBuf.size)
+        rawBuf.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
+        val merged = ArrayList(rawBuf)
         val fresh = ArrayList<JSONObject>()
         var replaced = false
         for (e in evs) {
@@ -244,11 +265,13 @@ class Page(val kind: String, id: String) {
             // Rows stay bounded on a long session: past the cap they are drawn anew from the events raw keeps.
             redraw(merged)
         } else {
-            raw = merged.takeLast(Store.PAGE_KEEP)
+            rawBuf.clear()
+            val keep = if (merged.size > Store.PAGE_KEEP) merged.subList(merged.size - Store.PAGE_KEEP, merged.size) else merged
+            rawBuf.addAll(keep)
             fresh.forEach(chat::add)
             drawn += fresh.size
         }
-        return finish(fresh)
+        return finish(fresh, reset = false, deferPublish = deferPublish)
     }
 }
 
@@ -257,8 +280,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected val store = Store(app.noBackupFilesDir)
     private val storedChat = viewModelScope.async(Dispatchers.IO) { if (prefs.device != null) store.read(Store.CHAT) else null }
 
-    override var api = Api(prefs.server); protected set
+    override var api = Api(prefs.server, app.cacheDir); protected set
     override val scope get() = viewModelScope
+    override val cacheDir: File get() = getApplication<Application>().cacheDir
 
     var theme by mutableStateOf(prefs.theme); protected set
     var customTheme by mutableStateOf(prefs.customTheme); protected set
@@ -340,6 +364,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             liveRe = 0L
         }
 
+        var stalePublish = false
+
         fun rebuildCache() {
             val asks = Asks()
             chat = Chat(asks = asks)
@@ -350,18 +376,45 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             items = chat.items.toList()
             trail = trailChat.items.toList()
             waiting = chat.waiting
+            stalePublish = false
         }
 
-        fun routeAndPublish(ev: JSONObject) {
+        fun routeOnly(ev: JSONObject) {
             if (ev.inTraj()) trailChat.add(ev) else chat.add(ev)
+            stalePublish = true
+        }
+
+        fun ensurePublished() {
+            if (!stalePublish) return
             items = chat.items.toList()
             trail = trailChat.items.toList()
             waiting = chat.waiting
+            stalePublish = false
         }
     }
 
     protected var mainCache = ConvCache()
-    protected val threadCaches = HashMap<String, ConvCache>()
+    protected val threadCaches = object : LinkedHashMap<String, ConvCache>(MAX_THREAD_CACHES + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ConvCache>?): Boolean =
+            size > MAX_THREAD_CACHES
+    }
+
+    protected fun trimThreadCaches(keep: Int = 0) {
+        if (keep <= 0) {
+            threadCaches.clear()
+            return
+        }
+        val it = threadCaches.entries.iterator()
+        while (threadCaches.size > keep && it.hasNext()) {
+            it.next()
+            it.remove()
+        }
+    }
+
+    protected fun clearMediaCache() {
+        val target = api
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) { target.clearMediaCache() }
+    }
 
     protected var events = ArrayList<JSONObject>()
     protected var chat = Chat()
@@ -394,6 +447,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected abstract val isReady: Boolean
     protected abstract val clientName: String
     protected open val policy = StreamPolicy()
+    protected open val allowChatTrim: Boolean get() = true
     protected open val activeTransport: Boolean get() = foreground
     protected open val hasNetwork: Boolean get() = true
 
@@ -505,6 +559,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                             if (handle(next, deferPublish = true)) dirty = true
                         }
                         if (dirty) publish()
+                        flushPendingPage()
                     }
                 }
                 var err: Exception? = null
@@ -704,6 +759,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             }
         }
         next.flushLive()
+        next.ensurePublished()
         events = next.events
         chat = next.chat
         trailChat = next.trailChat
@@ -747,9 +803,17 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             cache.events = ArrayList(cache.events.takeLast(Store.CHAT_KEEP))
             cache.rebuildCache()
         } else {
-            cache.routeAndPublish(ev)
+            cache.routeOnly(ev)
         }
         return true
+    }
+
+    protected fun trimActiveChatIfNeeded() {
+        if (allowChatTrim && events.size > policy.maxChatEvents) {
+            events = ArrayList(events.takeLast(Store.CHAT_KEEP))
+            rebuild()
+            onChatTrimmed(events.firstOrNull()?.optLong("id") ?: 0L)
+        }
     }
 
     // ---------- chat rendering and streaming ----------
@@ -866,7 +930,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
         events.add(ev)
         if (isMain) chatDirty = true
-        val trimmed = events.size > policy.maxChatEvents
+        // Pause routine trimming while the user is scrolled up (e.g. viewing a search hit); keep a hard ceiling.
+        val cap = if (allowChatTrim) policy.maxChatEvents
+            else if (policy.maxChatEvents > Int.MAX_VALUE / 4) Int.MAX_VALUE else policy.maxChatEvents * 4
+        val trimmed = events.size > cap
         if (trimmed) {
             events = ArrayList(events.takeLast(Store.CHAT_KEEP))
             rebuild()
@@ -953,34 +1020,17 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             "w" -> {
                 val wid = ev.str("worker")
                 val inner = ev.optJSONObject("ev")
-                if (wid.isNotEmpty() && inner != null) {
-                    if (activeThreadId == wid) {
-                        val dirty = applyActiveEvent(inner, deferPublish, isMain = false)
-                        onThreadChatEvent(wid, inner)
-                        return dirty
-                    }
-                    val cached = threadCaches[wid]
-                    if (cached != null) {
-                        applyStoredToCache(inner, cached)
-                        return false
-                    }
+                if (wid.isNotEmpty() && inner != null && activeThreadId == wid) {
+                    val dirty = applyActiveEvent(inner, deferPublish, isMain = false)
+                    onThreadChatEvent(wid, inner)
+                    return dirty
                 }
-                workerEvent(ev)
+                workerEvent(ev, deferPublish)
             }
             "w_delta" -> {
                 val wid = ev.str("worker")
                 if (wid.isNotEmpty() && activeThreadId == wid) {
                     pushDelta(ev)
-                } else if (wid.isNotEmpty() && threadCaches[wid] != null) {
-                    val text = ev.str("text")
-                    if (text.isNotEmpty()) {
-                        val c = threadCaches[wid]!!
-                        if (c.liveIsEmpty()) {
-                            c.liveLane = if (ev.str("lane") == "t") "t" else "c"
-                            c.liveRe = ev.optLong("re")
-                        }
-                        c.appendLive(text)
-                    }
                 } else {
                     workerDelta(ev)
                 }
@@ -1035,17 +1085,34 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     private fun takeSessions(list: List<JSONObject>) {
-        // A session seen for the first time starts read; only turns that end after that get marked.
+        // A session seen for the first time starts read; only clone seen when a new id appears or pruning is needed.
         var fresh = false
-        val s = JSONObject(seen.toString())
         for (x in list) {
             val id = x.str("session_id")
-            if (id.isNotEmpty() && !s.has(id)) {
-                s.put(id, if (x.str("status") == "busy") 0.0 else x.optDouble("active", 0.0))
+            if (id.isNotEmpty() && !seen.has(id)) {
                 fresh = true
+                break
             }
         }
-        if (fresh) saveSeen(s)
+        val prune = seen.length() > MAX_SEEN_KEYS
+        if (fresh || prune) {
+            val s = JSONObject(seen.toString())
+            if (prune) {
+                val liveIds = HashSet<String>(list.size)
+                for (x in list) x.str("session_id").takeIf { it.isNotEmpty() }?.let(liveIds::add)
+                val stale = ArrayList<String>()
+                s.keys().forEach { k -> if (k !in liveIds) stale.add(k) }
+                val drop = (s.length() - MAX_SEEN_KEYS).coerceAtMost(stale.size)
+                for (i in 0 until drop) s.remove(stale[i])
+            }
+            for (x in list) {
+                val id = x.str("session_id")
+                if (id.isNotEmpty() && !s.has(id)) {
+                    s.put(id, if (x.str("status") == "busy") 0.0 else x.optDouble("active", 0.0))
+                }
+            }
+            saveSeen(s)
+        }
         sessions = list
         rosterLoaded = true
         page?.takeIf { it.kind == "session" }?.let { pg ->
@@ -1241,7 +1308,15 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         appendPageLive(pg, delta)
     }
 
-    private fun workerEvent(ev: JSONObject) {
+    private var pendingPagePublish: Page? = null
+
+    private fun flushPendingPage() {
+        val pg = pendingPagePublish ?: return
+        pendingPagePublish = null
+        if (page === pg) pg.publishItems()
+    }
+
+    private fun workerEvent(ev: JSONObject, deferPublish: Boolean = false) {
         val wid = ev.str("worker")
         val e = ev.optJSONObject("ev") ?: return
         if (openingTargetId == wid) {
@@ -1253,7 +1328,11 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         val id = if (e.opt("id") is Number) e.getLong("id") else null
         if (e.str("type") in setOf("assistant", "tool", "update", "system", "approval")) clearPageLive(pg)
         val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
-        if (pg.take(listOf(e), reset = false)) { pg.dirty = true; savePage(pg) }
+        if (pg.take(listOf(e), reset = false, deferPublish = deferPublish)) {
+            if (deferPublish) pendingPagePublish = pg
+            pg.dirty = true
+            savePage(pg)
+        }
         if (pg.kind == "thread") onThreadViewed(pg)
         if (gapped) { pg.gapAt = id; refreshPage(prev) }
     }
@@ -1533,6 +1612,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         decide(a.aid, approve, if (a.options.isEmpty()) null else if (approve) "once" else "deny", retryOnFail = false, onFail = onFail)
 
     companion object {
+        const val MAX_THREAD_CACHES = 3
+        private const val MAX_SEEN_KEYS = 200
         val OPEN = JSONObject()
     }
 }
