@@ -492,7 +492,7 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
                 |app, _, _, cx| {
                     app.state.tasks_view_all = false;
                     app.prefs.tasks_view = "now".into();
-                    seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                    app.runtime.write_prefs(app.data_dir.clone(), app.prefs.clone());
                     cx.notify();
                 },
             )))
@@ -500,7 +500,7 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
                 |app, _, _, cx| {
                     app.state.tasks_view_all = true;
                     app.prefs.tasks_view = "all".into();
-                    seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                    app.runtime.write_prefs(app.data_dir.clone(), app.prefs.clone());
                     cx.notify();
                 },
             ))),

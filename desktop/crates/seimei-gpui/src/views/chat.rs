@@ -5235,7 +5235,7 @@ mod timeline {
     ) -> ReducedTimeline {
         let mut slots: Vec<Slot> = Vec::with_capacity(events.len());
         let mut last_day: Option<(i32, i32)> = None;
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<std::borrow::Cow<'_, str>> = HashSet::new();
         let mut said: HashMap<u64, String> = HashMap::new();
         let mut by_id: HashMap<u64, usize> = HashMap::new();
         let mut spoken_users: HashSet<u64> = HashSet::new();

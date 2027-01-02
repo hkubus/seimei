@@ -7,8 +7,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use seimei_client::api::SeimeiClient;
-use seimei_client::cache::{ChatCacheWriter, UiPrefs, write_prefs_async};
+use seimei_client::cache::{ChatCacheWriter, PageCacheWriter, UiPrefs, tail_events, write_prefs_async};
 use seimei_client::models::{EventRecord, StreamEvent};
+use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -30,6 +31,7 @@ pub struct AppRuntime {
     stream_wake: Mutex<Option<Arc<Notify>>>,
     stream_error: Arc<Mutex<Option<String>>>,
     chat_cache: ChatCacheWriter,
+    page_cache: PageCacheWriter,
 }
 
 impl AppRuntime {
@@ -49,6 +51,7 @@ impl AppRuntime {
             stream_wake: Mutex::new(None),
             stream_error: Arc::new(Mutex::new(None)),
             chat_cache: ChatCacheWriter::default(),
+            page_cache: PageCacheWriter::default(),
         }
     }
 
@@ -124,13 +127,23 @@ impl AppRuntime {
     }
 
     /// Schedules a debounced background `chat-cache.json` write so SSE bursts never `fsync` on the UI thread.
-    pub fn schedule_chat_cache(&self, dir: PathBuf, events: Arc<[EventRecord]>) {
-        self.chat_cache.schedule(self.rt.handle(), dir, events);
+    pub fn schedule_chat_cache(&self, dir: PathBuf, events: &[EventRecord]) {
+        self.chat_cache.schedule(self.rt.handle(), dir, tail_events(events));
     }
 
     /// Flushes any pending debounced chat cache snapshot synchronously (called on hide/quit).
     pub fn flush_chat_cache(&self) {
         self.chat_cache.flush();
+    }
+
+    /// Schedules a debounced background detail-page cache write.
+    pub fn schedule_page_cache(&self, dir: PathBuf, key: String, meta: Value, events: Arc<[EventRecord]>) {
+        self.page_cache.schedule(self.rt.handle(), dir, key, meta, events);
+    }
+
+    /// Flushes any pending debounced page cache snapshots synchronously (called on hide/quit).
+    pub fn flush_page_cache(&self) {
+        self.page_cache.flush();
     }
 
     /// Persists UI preferences on the background blocking pool instead of fsyncing on the UI thread.

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use auto_launch::AutoLaunchBuilder;
 use seimei_client::util;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 #[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 #[cfg(not(target_os = "linux"))]
@@ -41,6 +41,8 @@ pub enum HostEvent {
     Quit,
     /// Server brand name changed (from `/api/hello`).
     BrandChanged { brand: String },
+    /// Autostart state changed from a tray/menu action.
+    AutostartChanged { enabled: bool },
 }
 
 pub struct GpuiHost {
@@ -48,6 +50,7 @@ pub struct GpuiHost {
     presence_tx: watch::Sender<PresenceState>,
     events_tx: broadcast::Sender<HostEvent>,
     shutdown_flag: AtomicBool,
+    shutdown_notify: Arc<Notify>,
 }
 
 impl GpuiHost {
@@ -78,6 +81,7 @@ impl GpuiHost {
             presence_tx,
             events_tx,
             shutdown_flag: AtomicBool::new(false),
+            shutdown_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -95,6 +99,11 @@ impl GpuiHost {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::SeqCst)
+    }
+
+    /// Wakes long-lived tray loops when the application is shutting down.
+    pub fn shutdown_signal(&self) -> Arc<Notify> {
+        self.shutdown_notify.clone()
     }
 
     pub fn brand(&self) -> String {
@@ -156,13 +165,16 @@ impl GpuiHost {
     }
 
     pub fn set_autostart(&self, enabled: bool) -> Result<(), String> {
-        set_autostart(enabled)
+        set_autostart(enabled)?;
+        let _ = self.events_tx.send(HostEvent::AutostartChanged { enabled });
+        Ok(())
     }
 
     /// Marks the process as shutting down so tray and hotkey loops stop.
     /// Idempotent so calling from both `on_app_quit` and `SeimeiApp::drop` is always safe.
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
     }
 }
 
@@ -416,22 +428,6 @@ fn build_tray_handles(host: &GpuiHost) -> Result<TrayHandles, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn handle_tray_menu_event(event: MenuEvent, handles: &TrayHandles, host: &Arc<GpuiHost>) {
-    match event.id().as_ref() {
-        "open" => host.request_show(),
-        "login" => {
-            let on = handles.login.is_checked();
-            if let Err(e) = host.set_autostart(on) {
-                eprintln!("seimei: start at login: {e}");
-                handles.login.set_checked(!on);
-            }
-        }
-        "quit" => host.request_quit(),
-        _ => {}
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
 fn refresh_tray_indicator(handles: &mut TrayHandles, host: &GpuiHost) {
     let b = host.brand();
     if b != handles.last_text {
@@ -454,6 +450,10 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
     #[cfg(not(target_os = "linux"))]
     {
         let _ = rt;
+        let (menu_tx, mut menu_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+            let _ = menu_tx.send(event.id().as_ref().to_string());
+        })));
         cx.spawn(async move |cx| {
             let mut handles = match build_tray_handles(&host) {
                 Ok(h) => h,
@@ -463,18 +463,38 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
                 }
             };
             refresh_tray_indicator(&mut handles, &host);
-            let mut ticks: u32 = 0;
+            let mut host_events = host.subscribe();
+            let shutdown = host.shutdown_signal();
             loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
                 if host.is_shutting_down() {
                     break;
                 }
-                while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                    handle_tray_menu_event(ev, &handles, &host);
-                }
-                ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(20) {
-                    refresh_tray_indicator(&mut handles, &host);
+                tokio::select! {
+                    _ = shutdown.notified() => break,
+                    Some(id) = menu_rx.recv() => match id.as_str() {
+                        "open" => host.request_show(),
+                        "login" => {
+                            let on = !host.autostart();
+                            if let Err(e) = host.set_autostart(on) {
+                                eprintln!("seimei: start at login: {e}");
+                                handles.login.set_checked(!on);
+                            } else {
+                                handles.login.set_checked(on);
+                            }
+                        }
+                        "quit" => host.request_quit(),
+                        _ => {}
+                    },
+                    ev = host_events.recv() => match ev {
+                        Ok(HostEvent::BrandChanged { .. }) => refresh_tray_indicator(&mut handles, &host),
+                        Ok(HostEvent::AutostartChanged { enabled }) => handles.login.set_checked(enabled),
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            refresh_tray_indicator(&mut handles, &host);
+                            handles.login.set_checked(host.autostart());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }
         })

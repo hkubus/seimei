@@ -12,7 +12,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -54,6 +54,38 @@ pub struct LaunchConfig {
     pub mode_override: Option<String>,
     pub freeze_motion: bool,
     pub window_size: (f32, f32),
+}
+
+const SSE_NOTIFY_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Coalesces stream-driven render notifications to at most one per frame window.
+#[derive(Debug, Default)]
+struct SseNotifyGate {
+    dirty: bool,
+    due: Option<Instant>,
+}
+
+impl SseNotifyGate {
+    fn mark_dirty(&mut self, now: Instant, interval: Duration) {
+        self.dirty = true;
+        if self.due.is_none() {
+            self.due = Some(now + interval);
+        }
+    }
+
+    fn due_at(&self) -> Option<Instant> {
+        self.dirty.then_some(self.due).flatten()
+    }
+
+    fn take_if_due(&mut self, now: Instant) -> bool {
+        if self.dirty && self.due.is_some_and(|due| now >= due) {
+            self.dirty = false;
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 type MetaPrefetchTuple = (
@@ -168,6 +200,7 @@ pub struct SeimeiApp {
     pub freeze_motion: bool,
     pending_open_first_agent: bool,
     pending_deep_link: Option<DeepLink>,
+    pub(crate) composer_ui_state: (bool, bool),
     pub(crate) theme_dirty: bool,
     pub(crate) window_title_dirty: bool,
     pending_search_focus: bool,
@@ -228,6 +261,9 @@ impl Drop for SeimeiApp {
             h.abort();
         }
         self.runtime.flush_chat_cache();
+        self.runtime.flush_page_cache();
+        chat_actions::audio::stop_all_audio();
+        chat_actions::clear_static_caches();
         // Shut down host daemon when exiting or running standalone; keep tray daemon alive on close-to-tray.
         if self.host.is_shutting_down() || GpuiHost::global().is_none() {
             self.host.shutdown();
@@ -293,11 +329,16 @@ impl SeimeiApp {
         let composer_input = cx.new(|cx| {
             TextInput::new("Message meimei", cx)
                 .multiline(true)
-                .on_change(move |_, _, cx| {
+                .on_change(move |value, _, cx| {
+                    let next = crate::app::chat_actions::composer_ui_key(value);
                     let _ = weak_chat_change.update(cx, |app, cx| {
                         app.state.slash_dismissed = false;
                         app.schedule_save_chat_draft(cx);
-                        cx.notify();
+                        let prev = app.composer_ui_state;
+                        app.composer_ui_state = next;
+                        if prev != next || next.1 {
+                            cx.notify();
+                        }
                     });
                 })
                 .on_submit(move |_, window, cx| {
@@ -480,6 +521,7 @@ impl SeimeiApp {
             freeze_motion: reduced,
             pending_open_first_agent: cfg.open_first_agent,
             pending_deep_link,
+            composer_ui_state: (false, false),
             theme_dirty: false,
             window_title_dirty: false,
             pending_search_focus: false,
@@ -910,7 +952,7 @@ impl SeimeiApp {
             HostEvent::BrandChanged { brand } => {
                 self.apply_brand_state(&brand, cx);
             }
-            HostEvent::ShowWindow | HostEvent::Quit => {}
+            HostEvent::ShowWindow | HostEvent::Quit | HostEvent::AutostartChanged { .. } => {}
         }
     }
 
@@ -1037,6 +1079,10 @@ impl SeimeiApp {
         // P0 fix: bump auth generation so any in-flight async completions from
         // the previous session/server are discarded when they resolve.
         self.auth_gen = self.auth_gen.wrapping_add(1);
+        chat_actions::audio::stop_all_audio();
+        chat_actions::audio::clear_audio_errors();
+        chat_actions::clear_static_caches();
+        crate::theme::clear_resolved_theme_cache();
 
         if let Some(h) = self.stream_abort.take() {
             h.abort();
@@ -1294,7 +1340,7 @@ impl SeimeiApp {
                     self.state.events_rev = self.state.events_rev.wrapping_add(1);
                     self.state.last_id = hist.last;
                     self.last_id_atomic.store(hist.last, Ordering::SeqCst);
-                    self.runtime.schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.events.as_slice()));
+                    self.runtime.schedule_chat_cache(self.data_dir.clone(), &self.state.events);
                     self.prefetch_media(imgs, cx);
                     self.scroll_chat_to_bottom_soon(cx);
                 }
@@ -1396,32 +1442,70 @@ impl SeimeiApp {
         let (mut rx, abort, _wake) = self.runtime.start_stream_with_wake(client, self.last_id_atomic.clone());
         self.stream_abort = Some(abort);
         self._stream_pump = Some(cx.spawn(async move |weak, cx| {
-            while let Some(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while let Ok(more) = rx.try_recv() {
-                    batch.push(more);
-                }
-                let alive = weak.update(cx, |app, cx| {
-                    if app.auth_gen != auth_gen_at_start {
-                        return false;
+            let mut gate = SseNotifyGate::default();
+            loop {
+                let next = if let Some(due) = gate.due_at() {
+                    let wait = due.saturating_duration_since(Instant::now());
+                    let timer = cx.background_executor().timer(wait);
+                    tokio::pin!(timer);
+                    tokio::select! {
+                        _ = &mut timer => None,
+                        msg = rx.recv() => Some(msg),
                     }
-                    for ev in batch {
-                        if app.auth_gen != auth_gen_at_start {
-                            return false;
+                } else {
+                    Some(rx.recv().await)
+                };
+                match next {
+                    None => {
+                        let alive = weak.update(cx, |app, cx| {
+                            if app.auth_gen != auth_gen_at_start {
+                                return false;
+                            }
+                            if gate.take_if_due(Instant::now()) {
+                                cx.notify();
+                            }
+                            true
+                        });
+                        if !alive.unwrap_or(false) {
+                            break;
                         }
-                        app.handle_stream_event(ev, cx);
                     }
-                    cx.notify();
-                    true
-                });
-                if !alive.unwrap_or(false) {
-                    break;
+                    Some(None) => break,
+                    Some(Some(first)) => {
+                        let mut batch = vec![first];
+                        while let Ok(more) = rx.try_recv() {
+                            batch.push(more);
+                        }
+                        let alive = weak.update(cx, |app, cx| {
+                            if app.auth_gen != auth_gen_at_start {
+                                return false;
+                            }
+                            let mut dirty = false;
+                            for ev in batch {
+                                if app.auth_gen != auth_gen_at_start {
+                                    return false;
+                                }
+                                dirty |= app.handle_stream_event(ev, cx);
+                            }
+                            if dirty {
+                                gate.mark_dirty(Instant::now(), SSE_NOTIFY_INTERVAL);
+                            }
+                            if gate.take_if_due(Instant::now()) {
+                                cx.notify();
+                            }
+                            true
+                        });
+                        if !alive.unwrap_or(false) {
+                            break;
+                        }
+                    }
                 }
             }
         }));
     }
 
-    pub(super) fn record_approval_outcomes(&mut self, events: &[EventRecord]) {
+    pub(super) fn record_approval_outcomes(&mut self, events: &[EventRecord]) -> bool {
+        let mut changed = false;
         for ev in events {
             if ev.kind == "approval_done"
                 && let Some(aid) = ev.str_field("aid")
@@ -1432,21 +1516,23 @@ impl SeimeiApp {
                 self.state.approval_errors.remove(aid);
                 self.state.secret_revealed.remove(aid);
                 self.secret_inputs.remove(aid);
+                changed = true;
             }
         }
+        changed
     }
 
-    fn handle_stream_event(&mut self, ev: StreamEvent, cx: &mut Context<Self>) {
+    fn handle_stream_event(&mut self, ev: StreamEvent, cx: &mut Context<Self>) -> bool {
         match ev {
             StreamEvent::Stored(rec) => {
                 if self.state.active_thread.is_some() {
                     if rec.id <= self.state.main_cache.last_id {
-                        return;
+                        return false;
                     }
                     self.state.main_cache.last_id = rec.id;
-                    self.record_approval_outcomes(std::slice::from_ref(&rec));
+                    let mut dirty = self.record_approval_outcomes(std::slice::from_ref(&rec));
                     if let Some(rep) = rec.replaces {
-                        if let Some(slot) = self.state.main_cache.events.iter_mut().find(|e| e.id == rep) {
+                        if let Some(slot) = self.state.main_cache.events.iter_mut().rev().find(|e| e.id == rep) {
                             *slot = rec.clone();
                         } else {
                             self.state.main_cache.events.push(rec.clone());
@@ -1461,13 +1547,13 @@ impl SeimeiApp {
                         )
                     {
                         self.state.unread += 1;
+                        dirty = true;
                     }
-                    self.runtime
-                        .schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.main_cache.events.as_slice()));
-                    return;
+                    self.runtime.schedule_chat_cache(self.data_dir.clone(), &self.state.main_cache.events);
+                    return dirty;
                 }
                 if rec.id <= self.state.last_id {
-                    return;
+                    return false;
                 }
                 self.state.last_id = rec.id;
                 self.record_approval_outcomes(std::slice::from_ref(&rec));
@@ -1480,7 +1566,7 @@ impl SeimeiApp {
                 }
                 let mut replaced_in_place = false;
                 if let Some(rep) = rec.replaces {
-                    if let Some(slot) = self.state.events.iter_mut().find(|e| e.id == rep) {
+                    if let Some(slot) = self.state.events.iter_mut().rev().find(|e| e.id == rep) {
                         *slot = rec.clone();
                         replaced_in_place = true;
                     } else {
@@ -1497,7 +1583,8 @@ impl SeimeiApp {
                 {
                     self.state.unread += 1;
                 }
-                self.runtime.schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.events.as_slice()));
+                self.runtime.schedule_chat_cache(self.data_dir.clone(), &self.state.events);
+                true
             }
             StreamEvent::State(s) => {
                 if self.state.active_thread.is_some() {
@@ -1505,8 +1592,14 @@ impl SeimeiApp {
                         self.state.main_cache.live_main.clear();
                         self.state.main_cache.live_streams.retain(|(k, _)| k != "main");
                     }
+                    if self.state.main_cache.session == s {
+                        return false;
+                    }
                     self.state.main_cache.session = s;
-                    return;
+                    return false;
+                }
+                if self.state.session == s {
+                    return false;
                 }
                 let was_busy = self.state.session.busy;
                 if !s.busy {
@@ -1515,14 +1608,19 @@ impl SeimeiApp {
                 }
                 self.state.session = s;
                 self.on_chat_state_updated(was_busy, cx);
+                true
             }
             StreamEvent::Delta { text, lane, stream, re } => {
                 if self.state.active_thread.is_some() {
-                    return;
+                    return false;
                 }
                 self.push_active_live_delta(text, lane, stream, re);
+                self.state.tab == Tab::Chat && !self.state.has_open_page()
             }
             StreamEvent::Workers { list, .. } => {
+                if self.state.workers == list {
+                    return false;
+                }
                 if let Some(detail) = &mut self.state.detail
                     && let DetailKind::Worker(id) = &detail.kind
                     && let Some(w) = list.iter().find(|w| &w.id == id)
@@ -1535,10 +1633,14 @@ impl SeimeiApp {
                     }
                 }
                 self.state.workers = list;
+                true
             }
             StreamEvent::Sessions(list) => {
                 if self.prefs.seed_sessions_seen(&list) {
                     self.runtime.write_prefs(self.data_dir.clone(), self.prefs.clone());
+                }
+                if self.state.sessions == list {
+                    return false;
                 }
                 if let Some(detail) = &mut self.state.detail
                     && let DetailKind::Session(pid) = &detail.kind
@@ -1548,56 +1650,84 @@ impl SeimeiApp {
                     merge_json_object(&mut detail.meta, patch);
                 }
                 self.state.sessions = list;
+                true
             }
             StreamEvent::Threads(v) => {
-                self.apply_threads_value(&v);
-                self.on_threads_sse_updated(cx);
+                let changed = self.apply_threads_value(&v);
+                if changed {
+                    self.on_threads_sse_updated(cx);
+                }
+                changed
             }
             StreamEvent::Swarms(list) => {
+                if let Some(open_id) = self.state.open_swarm_id.as_deref()
+                    && !list.iter().any(|s| s.id == open_id)
+                {
+                    self.close_swarm_detail(cx);
+                }
+                if self.state.swarms == list {
+                    return false;
+                }
                 let mut follow_swarm_bottom = false;
-                if let Some(open_id) = self.state.open_swarm_id.as_deref() {
-                    if let Some(next_swarm) = list.iter().find(|s| s.id == open_id) {
-                        let prev_len =
-                            self.state.swarms.iter().find(|s| s.id == open_id).map(|s| s.board.len()).unwrap_or(0);
-                        let max_y: f32 = self.swarm_scroll.max_offset().y.into();
-                        let cur_y: f32 = (-self.swarm_scroll.offset().y).into();
-                        let near_bottom = max_y <= 1.0 || (max_y - cur_y) <= 96.0;
-                        if next_swarm.board.len() > prev_len && near_bottom {
-                            follow_swarm_bottom = true;
-                        }
-                    } else {
-                        self.close_swarm_detail(cx);
+                if let Some(open_id) = self.state.open_swarm_id.as_deref()
+                    && let Some(next_swarm) = list.iter().find(|s| s.id == open_id)
+                {
+                    let prev_len =
+                        self.state.swarms.iter().find(|s| s.id == open_id).map(|s| s.board.len()).unwrap_or(0);
+                    let max_y: f32 = self.swarm_scroll.max_offset().y.into();
+                    let cur_y: f32 = (-self.swarm_scroll.offset().y).into();
+                    let near_bottom = max_y <= 1.0 || (max_y - cur_y) <= 96.0;
+                    if next_swarm.board.len() > prev_len && near_bottom {
+                        follow_swarm_bottom = true;
                     }
                 }
+                let visible = self.state.open_swarm_id.is_some()
+                    || self.state.tab == Tab::Agents
+                    || (self.state.tab == Tab::Chat && !self.state.has_open_page());
                 self.state.swarms = list;
                 if follow_swarm_bottom {
                     crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::SWARM, &self.swarm_scroll, cx);
                 }
+                visible
             }
             StreamEvent::Tasks(v) => {
-                self.apply_tasks_snapshot(v, cx);
+                let changed = self.apply_tasks_snapshot(v, cx);
+                changed && self.state.tab == Tab::Tasks
             }
             StreamEvent::Usage(v) => {
+                if self.state.usage.as_ref() == Some(&v) {
+                    return false;
+                }
                 self.state.usage = Some(v);
+                self.state.tab == Tab::Usage
             }
             StreamEvent::Theme(rec) => {
+                if self.state.phone_seed.as_ref() == Some(&rec) {
+                    return false;
+                }
+                let mut dirty = false;
                 if crate::theme::should_rebuild_on_phone_seed(
                     self.effective_preset(),
                     self.state.phone_seed.as_ref(),
                     &rec,
                 ) {
                     self.theme_dirty = true;
+                    dirty = true;
                 }
                 self.state.phone_seed = Some(rec);
+                dirty
             }
             StreamEvent::Notify { title, body } => {
                 let text = if body.is_empty() { title } else { format!("{title}: {body}") };
-                if !text.is_empty() {
+                let had_text = !text.is_empty();
+                if had_text {
                     self.show_snack(text, None, cx);
                 }
                 if self.state.tab == Tab::Watches {
                     self.refresh_watches(cx);
+                    return true;
                 }
+                had_text
             }
             StreamEvent::WorkerEvent(v) => {
                 let target = v["worker"].as_str().or_else(|| v["id"].as_str()).unwrap_or("");
@@ -1605,21 +1735,21 @@ impl SeimeiApp {
                     && (self.state.active_thread.as_deref() == Some(target)
                         || self.state.find_thread(target).is_some()
                         || self.state.thread_caches.contains_key(target));
-                if is_thread {
-                    self.on_thread_stream_event(target, &v, cx);
-                } else {
-                    self.on_worker_event(&v, cx);
-                }
+                if is_thread { self.on_thread_stream_event(target, &v, cx) } else { self.on_worker_event(&v, cx) }
             }
             StreamEvent::WorkerDelta { worker, text, lane, stream, re } => {
                 if self.state.active_thread.as_deref() == Some(worker.as_str()) {
                     self.push_active_live_delta(text, lane, stream, re);
+                    self.state.tab == Tab::Chat && !self.state.has_open_page()
                 } else {
-                    self.on_worker_delta(&worker, &text, cx);
+                    self.on_worker_delta(&worker, &text, cx)
                 }
             }
             StreamEvent::ThreadState { thread, state } => {
                 if self.state.active_thread.as_deref() == Some(thread.as_str()) {
+                    if self.state.session == state {
+                        return false;
+                    }
                     let was_busy = self.state.session.busy;
                     if !state.busy {
                         self.state.live_main.clear();
@@ -1627,48 +1757,57 @@ impl SeimeiApp {
                     }
                     self.state.session = state;
                     self.on_chat_state_updated(was_busy, cx);
+                    self.state.tab == Tab::Chat && !self.state.has_open_page()
                 } else {
                     let entry = self.state.thread_caches.entry(thread).or_default();
+                    if entry.session == state {
+                        return false;
+                    }
                     if !state.busy {
                         entry.live_main.clear();
                         entry.live_streams.retain(|(k, _)| k != "main");
                     }
                     entry.session = state;
+                    false
                 }
             }
             StreamEvent::SessionEvent(v) => {
                 self.on_session_event(&v, cx);
+                false
             }
-            StreamEvent::Status(st) => match st {
-                StreamStatus::Connecting => self.state.connecting = true,
-                StreamStatus::Online => {
-                    let was_connecting = self.state.connecting;
-                    let was_offline = !self.state.online || self.state.away_since_ms.is_some();
-                    self.state.connecting = false;
-                    self.state.online = true;
-                    self.state.away_since_ms = None;
-                    self.state.stream_error = None;
-                    if was_connecting && self.state.chat_pinned {
-                        self.scroll_chat_to_bottom_soon(cx);
-                        crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
+            StreamEvent::Status(st) => {
+                match st {
+                    StreamStatus::Connecting => self.state.connecting = true,
+                    StreamStatus::Online => {
+                        let was_connecting = self.state.connecting;
+                        let was_offline = !self.state.online || self.state.away_since_ms.is_some();
+                        self.state.connecting = false;
+                        self.state.online = true;
+                        self.state.away_since_ms = None;
+                        self.state.stream_error = None;
+                        if was_connecting && self.state.chat_pinned {
+                            self.scroll_chat_to_bottom_soon(cx);
+                            crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
+                        }
+                        if was_offline {
+                            self.on_stream_reconnected(cx);
+                        } else {
+                            // Opening /api/stream resets server-side view and focus, so re-send current presence.
+                            self.update_presence(None);
+                        }
                     }
-                    if was_offline {
-                        self.on_stream_reconnected(cx);
-                    } else {
-                        // Opening /api/stream resets server-side view and focus, so re-send current presence.
-                        self.update_presence(None);
+                    StreamStatus::Away { since_ms } => {
+                        self.state.connecting = false;
+                        self.state.online = false;
+                        self.state.away_since_ms = Some(since_ms);
+                        self.state.stream_error = self.runtime.last_stream_error();
+                    }
+                    StreamStatus::Unauthorized => {
+                        self.handle_auth_loss(Some("Session expired. Sign in again.".into()), cx);
                     }
                 }
-                StreamStatus::Away { since_ms } => {
-                    self.state.connecting = false;
-                    self.state.online = false;
-                    self.state.away_since_ms = Some(since_ms);
-                    self.state.stream_error = self.runtime.last_stream_error();
-                }
-                StreamStatus::Unauthorized => {
-                    self.handle_auth_loss(Some("Session expired. Sign in again.".into()), cx);
-                }
-            },
+                true
+            }
         }
     }
 
@@ -2144,11 +2283,18 @@ impl SeimeiApp {
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
+        chat_actions::audio::stop_all_audio();
+        chat_actions::audio::clear_audio_errors();
+        chat_actions::clear_static_caches();
+        crate::theme::clear_resolved_theme_cache();
+        self.runtime.flush_chat_cache();
+        self.runtime.flush_page_cache();
         if let Some(client) = self.client.clone() {
             self.runtime.report_presence(client, "hidden", false);
         }
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         self.state.thread_caches.clear();
+        self.media = MediaMap::default();
         self.media_inflight.clear();
         crate::memory::clear_window_caches(window, cx);
     }
@@ -2510,6 +2656,27 @@ mod tests {
     use crate::state::{ActiveSheet, ConfirmAction, DetailKind, DetailPageState};
 
     static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn sse_notify_gate_coalesces_bursts_into_one_frame_notify() {
+        let mut gate = SseNotifyGate::default();
+        let t0 = Instant::now();
+        let window = Duration::from_millis(16);
+        gate.mark_dirty(t0, window);
+        gate.mark_dirty(t0 + Duration::from_millis(4), window);
+        gate.mark_dirty(t0 + Duration::from_millis(9), window);
+        assert!(!gate.take_if_due(t0 + Duration::from_millis(15)));
+        assert_eq!(gate.due_at(), Some(t0 + window));
+        assert!(gate.take_if_due(t0 + window));
+        assert!(!gate.take_if_due(t0 + window));
+        assert_eq!(gate.due_at(), None);
+
+        // A later event starts a new window instead of notifying immediately.
+        let t1 = t0 + Duration::from_millis(20);
+        gate.mark_dirty(t1, window);
+        assert!(!gate.take_if_due(t1));
+        assert!(gate.take_if_due(t1 + window));
+    }
 
     #[test]
     fn random_keyboard_inputs_and_scrolling_across_screens_never_panic() {
@@ -4049,6 +4216,60 @@ mod tests {
             "expected virtualized swarm board to remain bounded while scrolling, got {blocks_mid}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detail_view_virtualizes_long_worker_timeline() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(true);
+        crate::components::markdown::clear_caches();
+        crate::views::agents::clear_caches();
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-detail-virt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            let mut detail = DetailPageState::new(
+                DetailKind::Worker("w-perf".into()),
+                false,
+                serde_json::json!({"name": "w-perf", "state": "running"}),
+            );
+            detail.has_more = false;
+            for i in 1..=120u64 {
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": "assistant",
+                    "text": format!("Detail reply {i}\n\nSecond paragraph for detail event {i}."),
+                })) {
+                    detail.events.push(ev);
+                }
+            }
+            app.state.detail = Some(detail);
+            app
+        });
+
+        win.draw();
+        win.draw();
+        let blocks = crate::components::markdown::test_frame_block_count();
+        assert!(blocks > 0 && blocks < 80, "expected virtualized detail timeline, got {blocks} painted blocks");
+        let max_y = win.update(|app, _, _| f32::from(app.detail_scroll.max_offset().y));
+        assert!(max_y > 500.0, "expected scrollable detail timeline, got max_y={max_y}");
+
+        drop(win);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

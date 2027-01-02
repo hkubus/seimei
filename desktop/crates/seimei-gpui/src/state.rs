@@ -95,7 +95,7 @@ pub struct ThreadChatCache {
     pub has_more: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectSuggestion {
     pub name: String,
     pub cwd: Option<String>,

@@ -163,9 +163,9 @@ impl SeimeiApp {
 
     /// Applies an incoming tasks snapshot (SSE or HTTP), deduplicating identical boards, updating `clear_since`,
     /// persisting the cache asynchronously, and reloading the archive when its count changes.
-    pub(crate) fn apply_tasks_snapshot(&mut self, v: Value, cx: &mut Context<Self>) {
+    pub(crate) fn apply_tasks_snapshot(&mut self, v: Value, cx: &mut Context<Self>) -> bool {
         if self.state.tasks.as_ref() == Some(&v) {
-            return;
+            return false;
         }
         let prev_archived = self.state.tasks.as_ref().and_then(|t| t["archived"].as_u64()).unwrap_or(0);
         let next_archived = v["archived"].as_u64().unwrap_or(0);
@@ -174,14 +174,17 @@ impl SeimeiApp {
         self.state.tasks_error = None;
 
         let dir = self.data_dir.clone();
-        self.runtime.spawn(async move {
-            cache::write_cached_page_async(dir, TASKS_CACHE_KEY.into(), v, Vec::new()).await;
-        });
+        self.runtime.schedule_page_cache(
+            dir,
+            TASKS_CACHE_KEY.into(),
+            v,
+            std::sync::Arc::from(Vec::<seimei_client::models::EventRecord>::new()),
+        );
 
         if self.state.tasks_show_archived && next_archived != prev_archived {
             self.refresh_tasks_archive(cx);
         }
-        cx.notify();
+        true
     }
 
     pub fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
@@ -199,7 +202,11 @@ impl SeimeiApp {
             app.state.tasks_refreshing = false;
             app.state.tasks_loading = false;
             match res {
-                Ok(v) => app.apply_tasks_snapshot(v, cx),
+                Ok(v) => {
+                    if app.apply_tasks_snapshot(v, cx) {
+                        cx.notify();
+                    }
+                }
                 Err(e) => {
                     app.state.tasks_error = Some(e);
                     cx.notify();

@@ -41,4 +41,4 @@ wl-clipboard-rs = "0.9.5"
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 [dev-dependencies]
-gpui = { package = "gpui-ce", version = "0.3.0", features = ["test-support"] }
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["test-support"] }

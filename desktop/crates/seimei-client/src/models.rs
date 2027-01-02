@@ -1,5 +1,7 @@
 //! Wire data models matching seimei's HTTP and SSE JSON protocol.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -137,7 +139,7 @@ pub struct AuthMe {
     pub theme: Option<ThemeDefaults>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DispatcherState {
     #[serde(default, deserialize_with = "null_default")]
     pub connected: bool,
@@ -312,13 +314,13 @@ impl EventRecord {
     }
 
     /// Stable string key for deduplication and UI element IDs across numeric and string-ID logs.
-    pub fn id_key(&self) -> String {
+    pub fn id_key(&self) -> Cow<'_, str> {
         if !self.raw_id.is_empty() {
-            self.raw_id.clone()
+            Cow::Borrowed(self.raw_id.as_str())
         } else if self.id > 0 {
-            self.id.to_string()
+            Cow::Owned(self.id.to_string())
         } else {
-            String::new()
+            Cow::Borrowed("")
         }
     }
 
@@ -376,7 +378,7 @@ impl EventRecord {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerInfo {
     pub id: String,
     #[serde(default, deserialize_with = "null_default")]
@@ -489,7 +491,7 @@ pub struct SwarmInfo {
     pub owner_thread_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserSessionInfo {
     pub pid: u64,
     #[serde(default, deserialize_with = "null_default")]
@@ -603,7 +605,7 @@ pub struct ThreadPatchRequest {
     pub archived: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub id: String,
     #[serde(default, deserialize_with = "null_default")]
@@ -884,7 +886,7 @@ pub struct SecretInfo {
     pub device: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThemeSeedRecord {
     #[serde(default)]
     pub seed: Option<String>,

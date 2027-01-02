@@ -38,6 +38,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes a file atomically via a freshly created same-dir temp file; a private file is 0600 from creation.
 pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    write_atomic(path, bytes, private, true)
+}
+
+/// Writes a file atomically; `durable` fsyncs the temp file before rename for secrets and session state.
+pub fn write_atomic(path: &Path, bytes: &[u8], private: bool, durable: bool) -> Result<(), String> {
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
@@ -57,7 +62,7 @@ pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     let done = options.open(&tmp).and_then(|mut f| {
         use std::io::Write;
         f.write_all(bytes)?;
-        f.sync_all()
+        if durable { f.sync_all() } else { Ok(()) }
     });
     match done.and_then(|_| fs::rename(&tmp, path)) {
         Ok(()) => Ok(()),

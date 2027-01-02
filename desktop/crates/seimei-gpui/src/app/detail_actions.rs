@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Window};
@@ -30,6 +31,21 @@ const SESSION_POLL_SOON_MS: u64 = 600;
 const THREAD_SEEN_DEBOUNCE_MS: u64 = 800;
 const STOP_RETRY_MS: u64 = 3_000;
 const FLASH_CLEAR_MS: u64 = 1_400;
+
+fn cached_thread_events(events: &[EventRecord]) -> Arc<[EventRecord]> {
+    cache::tail_events(events)
+}
+
+fn cached_detail_events(events: &[EventRecord]) -> Arc<[EventRecord]> {
+    let mut tail: Vec<EventRecord> =
+        events.iter().rev().filter(|e| !is_pending_detail_event(e)).take(cache::KEEP_CHAT).cloned().collect();
+    tail.reverse();
+    tail.into()
+}
+
+fn is_open_detail_target(detail: Option<&DetailPageState>, target: &str) -> bool {
+    detail.is_some_and(|d| matches!(&d.kind, DetailKind::Worker(id) if id == target))
+}
 
 #[derive(Clone, Debug)]
 enum DetailSnackAction {
@@ -219,13 +235,13 @@ fn merge_session_events(existing: &mut Vec<EventRecord>, incoming: Vec<EventReco
     }
     let mut index: HashMap<String, usize> = HashMap::with_capacity(existing.len());
     for (i, e) in existing.iter().enumerate() {
-        let k = e.id_key();
+        let k = e.id_key().into_owned();
         if !k.is_empty() {
             index.insert(k, i);
         }
     }
     for ev in incoming {
-        let key = ev.id_key();
+        let key = ev.id_key().into_owned();
         if !key.is_empty()
             && let Some(&idx) = index.get(&key)
         {
@@ -246,6 +262,17 @@ fn merge_session_events(existing: &mut Vec<EventRecord>, incoming: Vec<EventReco
 fn merge_worker_thread_events(existing: &mut Vec<EventRecord>, incoming: Vec<EventRecord>) -> bool {
     if incoming.is_empty() {
         return false;
+    }
+    // O(1) append fast path for a single new numeric event with no pending bubbles at the tail.
+    if incoming.len() == 1 {
+        let ev = &incoming[0];
+        let tail_pending = existing.last().is_some_and(is_pending_detail_event);
+        let last_id = existing.last().filter(|e| !is_pending_detail_event(e)).map(|e| e.id).unwrap_or(0);
+        let ordered_tail = existing.is_empty() || (last_id > 0 && !tail_pending);
+        if !tail_pending && ordered_tail && ev.replaces.is_none() && ev.id > 0 && ev.id > last_id {
+            existing.push(incoming.into_iter().next().expect("single incoming event"));
+            return true;
+        }
     }
     let mut by_id: HashMap<u64, usize> = HashMap::with_capacity(existing.len());
     let mut max_id = 0u64;
@@ -378,35 +405,64 @@ fn parse_events(v: &Value) -> Vec<EventRecord> {
 
 impl SeimeiApp {
     /// Splits SSE/history live open threads (`list`) from `/api/threads` full history (`threads`) without clobbering either.
-    pub fn apply_threads_value(&mut self, v: &Value) {
+    pub fn apply_threads_value(&mut self, v: &Value) -> bool {
+        let mut changed = false;
         if let Some(items) = v.get("list").and_then(Value::as_array) {
-            self.state.threads =
+            let next: Vec<ThreadInfo> =
                 items.iter().filter_map(|x| serde_json::from_value::<ThreadInfo>(x.clone()).ok()).collect();
+            if self.state.threads != next {
+                self.state.threads = next;
+                changed = true;
+            }
             if let Some(n) = v.get("archived").and_then(Value::as_u64) {
-                self.state.threads_archived_count = n as usize;
+                let next_count = n as usize;
+                if self.state.threads_archived_count != next_count {
+                    self.state.threads_archived_count = next_count;
+                    changed = true;
+                }
             }
         }
         if let Some(items) = v.get("threads").and_then(Value::as_array) {
-            self.state.threads_all =
+            let next: Vec<ThreadInfo> =
                 items.iter().filter_map(|x| serde_json::from_value::<ThreadInfo>(x.clone()).ok()).collect();
-            if let Some(cwd) = v.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                self.state.threads_last_cwd = Some(cwd.to_string());
+            if self.state.threads_all != next {
+                self.state.threads_all = next;
+                changed = true;
             }
-            if let Some(n) = v.get("archived").and_then(Value::as_u64) {
-                self.state.threads_archived_count = n as usize;
+            if let Some(cwd) = v.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let next_cwd = Some(cwd.to_string());
+                if self.state.threads_last_cwd != next_cwd {
+                    self.state.threads_last_cwd = next_cwd;
+                    changed = true;
+                }
+            }
+            let next_count = if let Some(n) = v.get("archived").and_then(Value::as_u64) {
+                n as usize
             } else {
-                self.state.threads_archived_count = self.state.threads_all.iter().filter(|t| t.archived).count();
+                self.state.threads_all.iter().filter(|t| t.archived).count()
+            };
+            if self.state.threads_archived_count != next_count {
+                self.state.threads_archived_count = next_count;
+                changed = true;
             }
         }
         if v.get("defaults").is_some_and(Value::is_object) {
-            self.state.threads_defaults = Some(v["defaults"].clone());
+            let next = v["defaults"].clone();
+            if self.state.threads_defaults.as_ref() != Some(&next) {
+                self.state.threads_defaults = Some(next);
+                changed = true;
+            }
         }
         if let Some(arr) = v.get("recent_cwds").and_then(Value::as_array) {
-            self.state.threads_recent_cwds =
+            let next: Vec<String> =
                 arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(String::from).collect();
+            if self.state.threads_recent_cwds != next {
+                self.state.threads_recent_cwds = next;
+                changed = true;
+            }
         }
         if let Some(arr) = v.get("projects").and_then(Value::as_array) {
-            self.state.threads_projects = arr
+            let next: Vec<crate::state::ProjectSuggestion> = arr
                 .iter()
                 .filter_map(|p| {
                     let name = p["name"].as_str()?.trim().to_string();
@@ -418,7 +474,12 @@ impl SeimeiApp {
                     Some(crate::state::ProjectSuggestion { name, cwd, has_thread })
                 })
                 .collect();
+            if self.state.threads_projects != next {
+                self.state.threads_projects = next;
+                changed = true;
+            }
         }
+        changed
     }
 
     pub(crate) fn sync_derived_thread_project(&mut self, cx: &mut Context<Self>) {
@@ -668,15 +729,16 @@ impl SeimeiApp {
     }
 
     /// Applies one live SSE `"w"` sub-event belonging to project thread `tid`.
-    pub(crate) fn on_thread_stream_event(&mut self, tid: &str, v: &Value, cx: &mut Context<Self>) {
+    /// Returns true when the active view changed and needs a render pass.
+    pub(crate) fn on_thread_stream_event(&mut self, tid: &str, v: &Value, cx: &mut Context<Self>) -> bool {
         let raw_ev = v.get("ev").or_else(|| v.get("event"));
         let Some(rec) = raw_ev.and_then(|e| EventRecord::from_value(e.clone())) else {
-            return;
+            return false;
         };
         self.record_approval_outcomes(std::slice::from_ref(&rec));
         if self.state.active_thread.as_deref() == Some(tid) {
             if rec.id > 0 && rec.id <= self.state.last_id && rec.replaces.is_none() {
-                return;
+                return false;
             }
             if rec.id > self.state.last_id {
                 self.state.last_id = rec.id;
@@ -695,7 +757,7 @@ impl SeimeiApp {
             }
             let mut replaced_in_place = false;
             if let Some(rep) = rec.replaces {
-                if let Some(slot) = self.state.events.iter_mut().find(|e| e.id == rep) {
+                if let Some(slot) = self.state.events.iter_mut().rev().find(|e| e.id == rep) {
                     *slot = rec.clone();
                     replaced_in_place = true;
                 } else {
@@ -710,16 +772,17 @@ impl SeimeiApp {
             if rec.id > 0 {
                 self.schedule_thread_seen(tid.to_string(), rec.id, cx);
             }
+            true
         } else {
             let entry = self.state.thread_caches.entry(tid.to_string()).or_default();
             if rec.id > 0 && rec.id <= entry.last_id && rec.replaces.is_none() {
-                return;
+                return false;
             }
             if rec.id > entry.last_id {
                 entry.last_id = rec.id;
             }
             if let Some(rep) = rec.replaces {
-                if let Some(slot) = entry.events.iter_mut().find(|e| e.id == rep) {
+                if let Some(slot) = entry.events.iter_mut().rev().find(|e| e.id == rep) {
                     *slot = rec;
                 } else {
                     entry.events.push(rec);
@@ -727,19 +790,18 @@ impl SeimeiApp {
             } else {
                 entry.events.push(rec);
             }
-            let events_copy = entry.events.clone();
-            self.write_thread_disk_cache(tid, &events_copy);
+            let evs = cached_thread_events(&entry.events);
+            let dir = self.data_dir.clone();
+            self.runtime.schedule_page_cache(dir, format!("thread:{tid}"), Value::Null, evs);
+            false
         }
     }
 
     fn write_thread_disk_cache(&self, tid: &str, events: &[EventRecord]) {
         let key = format!("thread:{tid}");
-        let evs: Vec<EventRecord> =
-            events.iter().rev().take(300).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let evs = cached_thread_events(events);
         let dir = self.data_dir.clone();
-        self.runtime.spawn(async move {
-            cache::write_cached_page_async(dir, key, Value::Null, evs).await;
-        });
+        self.runtime.schedule_page_cache(dir, key, Value::Null, evs);
     }
 
     /// Opens the setup modal for creating a new persistent per-project thread.
@@ -982,12 +1044,10 @@ impl SeimeiApp {
     fn write_open_detail_cache(&self) {
         let Some(detail) = &self.state.detail else { return };
         let key = detail_storage_key(&detail.kind);
-        let events: Vec<EventRecord> = detail.events.iter().filter(|e| !is_pending_detail_event(e)).cloned().collect();
+        let events = cached_detail_events(&detail.events);
         let meta = detail.meta.clone();
         let dir = self.data_dir.clone();
-        self.runtime.spawn(async move {
-            cache::write_cached_page_async(dir, key, meta, events).await;
-        });
+        self.runtime.schedule_page_cache(dir, key, meta, events);
     }
 
     /// Evaluates whether `#spage` scroll handle is near the bottom and updates `detail.pinned`.
@@ -1059,40 +1119,44 @@ impl SeimeiApp {
     }
 
     /// Handles live SSE `WorkerEvent` for open worker detail with ID-gap backfill, sort, and scroll pinning.
-    pub(crate) fn on_worker_event(&mut self, v: &Value, cx: &mut Context<Self>) {
+    /// Returns true when the open detail page changed and needs a render pass.
+    pub(crate) fn on_worker_event(&mut self, v: &Value, cx: &mut Context<Self>) -> bool {
         let target = v["worker"].as_str().or_else(|| v["id"].as_str()).unwrap_or("");
         let raw_ev = v.get("ev").or_else(|| v.get("event"));
         let Some(ev_rec) = raw_ev.and_then(|e| EventRecord::from_value(e.clone())) else {
-            return;
+            return false;
         };
-        self.record_approval_outcomes(std::slice::from_ref(&ev_rec));
+        let mut dirty = self.record_approval_outcomes(std::slice::from_ref(&ev_rec));
 
         let pinned_now = self.is_detail_near_bottom();
         let mut prefetch = Vec::new();
         let mut backfill: Option<(DetailKind, u64)> = None;
         let mut should_scroll = false;
+        let mut cache_changed = false;
+        let matches = is_open_detail_target(self.state.detail.as_ref(), target);
 
-        if let Some(detail) = &mut self.state.detail {
-            let matches = matches!(&detail.kind, DetailKind::Worker(id) if id == target);
-            if matches {
-                detail.pinned = pinned_now;
-                let prev_last = last_numeric_event_id(&detail.events);
-                let has_gap = ev_rec.id > 0 && prev_last > 0 && ev_rec.id > prev_last + 1;
-                if matches!(ev_rec.kind.as_str(), "assistant" | "tool" | "update" | "system" | "approval") {
-                    detail.live.clear();
+        if let Some(detail) = &mut self.state.detail
+            && matches
+        {
+            dirty = true;
+            detail.pinned = pinned_now;
+            let prev_last = last_numeric_event_id(&detail.events);
+            let has_gap = ev_rec.id > 0 && prev_last > 0 && ev_rec.id > prev_last + 1;
+            if matches!(ev_rec.kind.as_str(), "assistant" | "tool" | "update" | "system" | "approval") {
+                detail.live.clear();
+            }
+            prefetch.extend(collect_event_images(std::slice::from_ref(&ev_rec)));
+            let kind_clone = detail.kind.clone();
+            if merge_worker_thread_events(&mut detail.events, vec![ev_rec]) {
+                cache_changed = true;
+                if detail.pinned {
+                    detail.missed = 0;
+                    should_scroll = true;
+                } else {
+                    detail.missed = detail.missed.saturating_add(1);
                 }
-                prefetch.extend(collect_event_images(std::slice::from_ref(&ev_rec)));
-                let kind_clone = detail.kind.clone();
-                if merge_worker_thread_events(&mut detail.events, vec![ev_rec]) {
-                    if detail.pinned {
-                        detail.missed = 0;
-                        should_scroll = true;
-                    } else {
-                        detail.missed = detail.missed.saturating_add(1);
-                    }
-                    if has_gap {
-                        backfill = Some((kind_clone, prev_last));
-                    }
+                if has_gap {
+                    backfill = Some((kind_clone, prev_last));
                 }
             }
         }
@@ -1105,26 +1169,32 @@ impl SeimeiApp {
         if let Some((kind, after)) = backfill {
             self.fetch_detail_after(kind, after, cx);
         }
-        self.write_open_detail_cache();
+        if cache_changed {
+            self.write_open_detail_cache();
+        }
+        dirty
     }
 
     /// Handles live SSE `WorkerDelta` for open worker detail respecting scroll-pin state.
-    pub(crate) fn on_worker_delta(&mut self, worker: &str, text: &str, _cx: &mut Context<Self>) {
+    pub(crate) fn on_worker_delta(&mut self, worker: &str, text: &str, _cx: &mut Context<Self>) -> bool {
         if text.is_empty() {
-            return;
+            return false;
         }
         let pinned_now = self.is_detail_near_bottom();
         let mut should_scroll = false;
+        let mut dirty = false;
         if let Some(detail) = &mut self.state.detail
             && matches!(&detail.kind, DetailKind::Worker(id) if id == worker)
         {
             detail.pinned = pinned_now;
             detail.live.push_str(text);
             should_scroll = detail.pinned;
+            dirty = true;
         }
         if should_scroll {
             crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
         }
+        dirty
     }
 
     /// Syncs project filter and remote deletion when SSE pushes an updated `threads` snapshot.
@@ -1394,8 +1464,9 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         let rx = self.runtime.dispatch(async move { c.threads().await.map_err(|e| e.to_string()) });
         self.spawn_bg(rx, cx, move |app, res, cx| {
-            if let Ok(v) = res {
-                app.apply_threads_value(&v);
+            if let Ok(v) = res
+                && app.apply_threads_value(&v)
+            {
                 cx.notify();
             }
         });
@@ -1557,7 +1628,7 @@ impl SeimeiApp {
         if let (Some(sid), Some(act)) = (seed_sid.as_deref(), seed_active)
             && self.prefs.mark_session_seen(sid, act)
         {
-            cache::write_prefs(&self.data_dir, &self.prefs);
+            self.runtime.write_prefs(self.data_dir.clone(), self.prefs.clone());
         }
 
         let kind = DetailKind::Session(pid);
@@ -1690,9 +1761,16 @@ impl SeimeiApp {
                         }
                         SessionPollOutcome::Data(v, force_reset) => {
                             backoff_ms = SESSION_POLL_BACKOFF_MIN_MS;
+                            let was_loading = detail.loading;
+                            let had_error = detail.error.take().is_some();
+                            let had_stop_pending = std::mem::take(&mut detail.stop_pending);
+                            let prev_meta = detail.meta.clone();
+                            let prev_diff = detail.diff.clone();
+                            let prev_ask = detail.ask.clone();
+                            let prev_cursor = detail.next_cursor.clone();
+                            let prev_sid = detail.session_id.clone();
                             detail.loading = false;
                             detail.error = None;
-                            detail.stop_pending = false;
 
                             if let Some(next) = json_cursor_to_string(&v["next"]) {
                                 detail.next_cursor = Some(next);
@@ -1744,6 +1822,17 @@ impl SeimeiApp {
                             };
 
                             let wait = session_poll_interval_ms(&v);
+                            let dirty = was_loading
+                                || had_error
+                                || had_stop_pending
+                                || updated
+                                || is_reset
+                                || should_scroll
+                                || detail.meta != prev_meta
+                                || detail.diff != prev_diff
+                                || detail.ask != prev_ask
+                                || detail.next_cursor != prev_cursor
+                                || detail.session_id != prev_sid;
                             if let (Some(sid), Some(act)) = (sid_opt.as_deref(), act_opt)
                                 && app.prefs.mark_session_seen(sid, act)
                             {
@@ -1759,7 +1848,9 @@ impl SeimeiApp {
                             if should_scroll {
                                 crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
                             }
-                            cx.notify();
+                            if dirty {
+                                cx.notify();
+                            }
                             ControlFlow::Continue(wait)
                         }
                     }
@@ -2511,6 +2602,46 @@ mod tests {
         assert_eq!(events[1].id, 6);
         assert_eq!(events[2].id, 7);
         assert_eq!(events[2].text.as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn merge_worker_thread_events_linear_stream_append_keeps_order() {
+        let mut events = Vec::new();
+        for id in 1..=1_500u64 {
+            let ev =
+                EventRecord::from_value(json!({"id": id, "type": "assistant", "text": format!("ev {id}")})).unwrap();
+            assert!(merge_worker_thread_events(&mut events, vec![ev]));
+        }
+        assert_eq!(events.len(), 1_500);
+        assert!(events.iter().enumerate().all(|(i, e)| e.id == i as u64 + 1));
+
+        // A duplicate id updates in place while appending later ids still advances the tail.
+        let dup = EventRecord::from_value(json!({"id": 500, "type": "assistant", "text": "replaced"})).unwrap();
+        assert!(merge_worker_thread_events(&mut events, vec![dup]));
+        assert_eq!(events.len(), 1_500);
+        assert_eq!(events[499].text.as_deref(), Some("replaced"));
+        let last = EventRecord::from_value(json!({"id": 1501, "type": "assistant", "text": "next"})).unwrap();
+        assert!(merge_worker_thread_events(&mut events, vec![last]));
+        assert_eq!(events.last().unwrap().id, 1501);
+    }
+
+    #[test]
+    fn detail_cache_snapshot_filters_pending_and_limits_to_active_worker() {
+        let events = vec![
+            EventRecord::from_value(json!({"id": 1, "type": "user", "text": "one"})).unwrap(),
+            make_pending_user_event("cid-1", "pending", &[], None),
+            EventRecord::from_value(json!({"id": 2, "type": "assistant", "text": "two"})).unwrap(),
+        ];
+        let cached = cached_detail_events(&events);
+        assert_eq!(cached.len(), 2);
+        assert!(cached.iter().all(|e| !is_pending_detail_event(e)));
+
+        let open = DetailPageState::new(DetailKind::Worker("w1".into()), false, Value::Null);
+        assert!(is_open_detail_target(Some(&open), "w1"));
+        assert!(!is_open_detail_target(Some(&open), "w2"));
+        assert!(!is_open_detail_target(None, "w1"));
+        let session = DetailPageState::new(DetailKind::Session(42), false, Value::Null);
+        assert!(!is_open_detail_target(Some(&session), "w1"));
     }
 
     #[test]

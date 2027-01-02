@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -39,10 +39,60 @@ const MIC_CHANNEL_CAP: usize = 32;
 const MAX_PLAY_BUF_SAMPLES: usize = RATE as usize * 3;
 const MAX_VOICE_NOTE_SAMPLES: usize = RATE as usize * 300;
 
-struct StopOnDrop(Arc<AtomicBool>);
+/// Blocking stop/finish signal used by audio threads instead of periodic sleep polling.
+struct AudioSignal {
+    stopped: AtomicBool,
+    finished: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl AudioSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    fn finish(&self) {
+        if !self.finished.swap(true, Ordering::SeqCst) {
+            self.wake();
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    fn wake(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    fn wait_stopped(&self) {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.stopped.load(Ordering::Relaxed) && !self.finished.load(Ordering::Relaxed) {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct StopOnDrop(Arc<AudioSignal>);
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stop();
     }
 }
 
@@ -84,7 +134,7 @@ async fn connect_ws(
     Ok(ws)
 }
 
-fn spawn_mono_input_capture(tx: mpsc::Sender<Vec<f32>>) -> Result<(u32, Arc<AtomicBool>), String> {
+fn spawn_mono_input_capture(tx: mpsc::Sender<Vec<f32>>) -> Result<(u32, Arc<AudioSignal>), String> {
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or_else(|| "No microphone found on this device".to_string())?;
     let supported = device.default_input_config().map_err(|e| format!("Microphone config unavailable: {e}"))?;
@@ -92,7 +142,7 @@ fn spawn_mono_input_capture(tx: mpsc::Sender<Vec<f32>>) -> Result<(u32, Arc<Atom
     let channels = usize::from(supported.channels()).max(1);
     let fmt = supported.sample_format();
     let cfg: StreamConfig = supported.into();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = AudioSignal::new();
     let stop_thread = stop.clone();
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -121,9 +171,7 @@ fn spawn_mono_input_capture(tx: mpsc::Sender<Vec<f32>>) -> Result<(u32, Arc<Atom
                 return;
             }
             let _ = ready_tx.send(Ok(()));
-            while !stop_thread.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            stop_thread.wait_stopped();
             drop(stream);
         })
         .map_err(|e| format!("Couldn't start microphone thread: {e}"))?;
@@ -283,7 +331,7 @@ struct PlayerInner {
     track: Arc<DecodedTrack>,
     frame_pos: Arc<AtomicUsize>,
     playing: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<AudioSignal>,
 }
 
 static ACTIVE_PLAYER: OnceLock<Mutex<Option<PlayerInner>>> = OnceLock::new();
@@ -311,7 +359,23 @@ pub fn stop_inline_audio() {
         && let Some(prev) = guard.take()
     {
         prev.playing.store(false, Ordering::SeqCst);
-        prev.stop.store(true, Ordering::SeqCst);
+        prev.stop.stop();
+    }
+}
+
+/// Stops inline playback, voice call, and dictation streams (window hide, logout, and quit hooks).
+pub fn stop_all_audio() {
+    stop_inline_audio();
+    hang_up_voice();
+    stop_asr_session(false);
+}
+
+/// Clears cached inline audio errors (window close and logout).
+pub fn clear_audio_errors() {
+    if let Some(slot) = AUDIO_ERRORS.get()
+        && let Ok(mut map) = slot.lock()
+    {
+        map.clear();
     }
 }
 
@@ -371,12 +435,16 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
 
     let frame_pos = Arc::new(AtomicUsize::new(0));
     let playing = Arc::new(AtomicBool::new(true));
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = AudioSignal::new();
+    let finished = AudioSignal::new();
 
     let t_cb = track.clone();
     let pos_cb = frame_pos.clone();
     let play_cb = playing.clone();
     let stop_thread = stop.clone();
+    let player_stop = stop.clone();
+    let finish_cb = finished.clone();
+    let finish_thread = finished.clone();
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -405,6 +473,7 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
                         play_cb.store(false, Ordering::Relaxed);
                         pos_cb.store(total_frames, Ordering::Relaxed);
                         last_atomic = total_frames;
+                        finish_cb.finish();
                         continue;
                     }
                     let base = idx * ch;
@@ -441,10 +510,15 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
                 return;
             }
             let _ = ready_tx.send(Ok(()));
-            while !stop_thread.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(30));
-            }
+            stop_thread.wait_stopped();
             drop(stream);
+            if finish_thread.is_finished()
+                && !stop_thread.is_stopped()
+                && let Ok(mut guard) = ACTIVE_PLAYER.get_or_init(Default::default).lock()
+                && guard.as_ref().is_some_and(|p| p.event_id == event_id && Arc::ptr_eq(&p.stop, &player_stop))
+            {
+                *guard = None;
+            }
         })
         .map_err(|e| format!("Couldn't spawn audio player thread: {e}"))?;
 
@@ -565,10 +639,10 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
     // Open speaker output stream for partner 16 kHz PCM16 playback.
     let play_buf = Arc::new(Mutex::new(VecDeque::<f32>::new()));
     let play_db_bits = Arc::new(AtomicU64::new((-120.0f64).to_bits()));
-    let out_stop = Arc::new(AtomicBool::new(false));
+    let out_stop = AudioSignal::new();
     let out_res = spawn_voice_output(play_buf.clone(), out_stop.clone());
     if let Err(e) = out_res {
-        in_stop.store(true, Ordering::SeqCst);
+        in_stop.stop();
         return Err(e);
     }
 
@@ -752,7 +826,7 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
     Ok(())
 }
 
-fn spawn_voice_output(play_buf: Arc<Mutex<VecDeque<f32>>>, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn spawn_voice_output(play_buf: Arc<Mutex<VecDeque<f32>>>, stop: Arc<AudioSignal>) -> Result<(), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or_else(|| "No speaker found on this device".to_string())?;
     let supported = device.default_output_config().map_err(|e| format!("Speaker config unavailable: {e}"))?;
@@ -805,9 +879,7 @@ fn spawn_voice_output(play_buf: Arc<Mutex<VecDeque<f32>>>, stop: Arc<AtomicBool>
                 return;
             }
             let _ = ready_tx.send(Ok(()));
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            stop.wait_stopped();
             drop(stream);
         })
         .map_err(|e| format!("Couldn't spawn voice output thread: {e}"))?;
@@ -1163,7 +1235,7 @@ pub fn start_asr_session(
                 Some(keep) = cmd_rx.recv() => {
                     stopped = true;
                     keep_on_end = keep;
-                    in_stop.store(true, Ordering::SeqCst);
+                    in_stop.stop();
                     if !keep {
                         if let Some(ws) = ws_opt.as_mut() {
                             let _ = ws.send(Message::Text(json!({"type":"drop"}).to_string().into())).await;
@@ -1237,7 +1309,7 @@ pub fn start_asr_session(
             }
         }
 
-        in_stop.store(true, Ordering::SeqCst);
+        in_stop.stop();
         if let Ok(mut s) = snap_task.lock() {
             if keep_on_end && !s.partial.trim().is_empty() {
                 let p = std::mem::take(&mut s.partial);

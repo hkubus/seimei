@@ -175,13 +175,18 @@ fn detect_platform_reduced_motion() -> bool {
 
 #[cfg(target_os = "macos")]
 fn detect_platform_reduced_motion() -> bool {
-    if let Ok(out) =
-        std::process::Command::new("defaults").args(["read", "com.apple.universalaccess", "reduceMotion"]).output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        return s.trim() == "1" || s.trim().eq_ignore_ascii_case("true");
-    }
+    let _ = std::thread::Builder::new().name("seimei-motion-probe".into()).spawn(|| {
+        if let Ok(out) =
+            std::process::Command::new("defaults").args(["read", "com.apple.universalaccess", "reduceMotion"]).output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if s.trim() == "1" || s.trim().eq_ignore_ascii_case("true") {
+                REDUCED_MOTION_OVERRIDE.store(true, Ordering::Relaxed);
+                REDUCED_MOTION_INITIALIZED.store(true, Ordering::Relaxed);
+            }
+        }
+    });
     false
 }
 
@@ -330,7 +335,7 @@ pub fn flash_ring_animation(reduced: bool) -> Animation {
 
 /// Infinite repeating pulse animation for running calls (1600ms) and stopping buttons (1000ms).
 pub fn pulse_repeat_animation(period_ms: u64) -> Animation {
-    Animation::new(Duration::from_millis(period_ms)).repeat()
+    Animation::new(Duration::from_millis(period_ms)).repeat().with_max_fps(15.0)
 }
 
 #[cfg(test)]

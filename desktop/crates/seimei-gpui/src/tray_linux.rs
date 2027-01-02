@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use futures_util::StreamExt;
 use zbus::connection::Builder as ConnectionBuilder;
@@ -12,7 +11,7 @@ use zbus::fdo::DBusProxy;
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::host_daemon::{GpuiHost, TRAY_ICON_PNG};
+use crate::host_daemon::{GpuiHost, HostEvent, TRAY_ICON_PNG};
 use crate::runtime::AppRuntime;
 
 const SNI_PATH: &str = "/StatusNotifierItem";
@@ -419,14 +418,21 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
 
         let mut last_brand = host.brand();
         let mut last_autostart = host.autostart();
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut host_events = host.subscribe();
+        let shutdown = host.shutdown_signal();
 
         loop {
+            if host.is_shutting_down() {
+                break;
+            }
             tokio::select! {
-                _ = tick.tick() => {
-                    if host.is_shutting_down() {
-                        break;
+                _ = shutdown.notified() => break,
+                ev = host_events.recv() => {
+                    match ev {
+                        Ok(HostEvent::BrandChanged { .. }) | Ok(HostEvent::AutostartChanged { .. }) => {}
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                     let brand = host.brand();
                     let autostart = host.autostart();

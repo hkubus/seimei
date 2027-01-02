@@ -1,6 +1,7 @@
 //! Agents list (Needs you / Working / Idle / Finished / Archived) and `#spage` detail view.
 //! Visual layout matches docs/screenshots/agents.png, agents-desktop-dark.png, and agent-detail-desktop-dark.png.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -67,7 +68,7 @@ fn is_paused_agent_row(row: &AgentRowData) -> bool {
 
 fn event_stable_key(ev: &EventRecord, idx: usize) -> String {
     let k = ev.id_key();
-    if k.is_empty() { format!("idx-{idx}") } else { k }
+    if k.is_empty() { format!("idx-{idx}") } else { k.into_owned() }
 }
 
 fn hash_activity_key(s: &str) -> u64 {
@@ -1262,6 +1263,169 @@ type DetailTimelineEntry = (DetailTimelineKey, Arc<Vec<DetailTimelineItem>>);
 
 static DETAIL_TIMELINE_CACHE: OnceLock<Mutex<Option<DetailTimelineEntry>>> = OnceLock::new();
 
+const DETAIL_ITEM_GAP: f32 = 12.0;
+const DETAIL_VIRT_MIN_ITEMS: usize = 24;
+const DETAIL_VIRT_OVERSCAN_PX: f32 = 360.0;
+const DETAIL_VIRT_MAX_MEASURED: usize = 512;
+
+#[derive(Default)]
+struct DetailVirtCache {
+    scope: String,
+    width_bucket: u32,
+    keys: Vec<String>,
+    heights: Vec<f32>,
+    measured: HashMap<String, f32>,
+}
+
+impl DetailVirtCache {
+    fn sync(&mut self, scope: &str, width_bucket: u32, keys: &[String], estimates: &[f32]) {
+        if self.scope != scope || self.width_bucket != width_bucket {
+            self.scope.clear();
+            self.scope.push_str(scope);
+            self.width_bucket = width_bucket;
+            self.measured.clear();
+        }
+        self.keys.clear();
+        self.keys.extend(keys.iter().cloned());
+        if self.measured.len() > DETAIL_VIRT_MAX_MEASURED {
+            let live: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            self.measured.retain(|k, _| live.contains(k.as_str()));
+        }
+        self.heights.clear();
+        self.heights.reserve(keys.len());
+        for (key, est) in keys.iter().zip(estimates.iter()) {
+            self.heights.push(self.measured.get(key).copied().unwrap_or(*est));
+        }
+    }
+
+    fn record_measured(&mut self, slot_idx: usize, key: &str, measured: f32) -> f32 {
+        let prev = self.heights.get(slot_idx).copied().unwrap_or(80.0);
+        if measured > 0.5 {
+            if let Some(slot) = self.heights.get_mut(slot_idx) {
+                *slot = measured;
+            }
+            self.measured.insert(key.to_string(), measured);
+            measured - prev
+        } else {
+            0.0
+        }
+    }
+
+    fn slot_top(&self, slot_idx: usize) -> f32 {
+        if slot_idx == 0 {
+            0.0
+        } else {
+            let end = slot_idx.min(self.heights.len());
+            self.heights[..end].iter().sum::<f32>() + (end as f32) * DETAIL_ITEM_GAP
+        }
+    }
+
+    fn window_for(&self, scroll_y: f32, vp_h: f32, pinned_tail: bool) -> (usize, usize, f32, f32) {
+        let n = self.heights.len();
+        if n <= DETAIL_VIRT_MIN_ITEMS {
+            return (0, n, 0.0, 0.0);
+        }
+        let (start, end) = if vp_h <= 1.0 && pinned_tail {
+            (n.saturating_sub(DETAIL_VIRT_MIN_ITEMS), n)
+        } else {
+            let eff_vp = if vp_h > 1.0 { vp_h } else { 800.0 };
+            let min_y = (scroll_y - DETAIL_VIRT_OVERSCAN_PX).max(0.0);
+            let max_y = scroll_y + eff_vp + DETAIL_VIRT_OVERSCAN_PX;
+            let mut y = 0.0_f32;
+            let mut first = n;
+            let mut last = 0usize;
+            for (i, &h) in self.heights.iter().enumerate() {
+                let top = y;
+                let bot = top + h;
+                if bot >= min_y && top <= max_y {
+                    if first == n {
+                        first = i;
+                    }
+                    last = i + 1;
+                }
+                y = bot + DETAIL_ITEM_GAP;
+            }
+            if first >= last {
+                if pinned_tail || (y > 0.0 && scroll_y >= y * 0.5) {
+                    (n.saturating_sub(DETAIL_VIRT_MIN_ITEMS), n)
+                } else {
+                    (0, DETAIL_VIRT_MIN_ITEMS.min(n))
+                }
+            } else {
+                (first, last)
+            }
+        };
+        let top_pad: f32 =
+            if start > 0 { self.heights[..start].iter().sum::<f32>() + (start as f32) * DETAIL_ITEM_GAP } else { 0.0 };
+        let bot_count = n.saturating_sub(end);
+        let bot_pad: f32 = if bot_count > 0 {
+            self.heights[end..].iter().sum::<f32>() + (bot_count as f32) * DETAIL_ITEM_GAP
+        } else {
+            0.0
+        };
+        (start, end, top_pad, bot_pad)
+    }
+}
+
+thread_local! {
+    static DETAIL_VIRT: RefCell<DetailVirtCache> = RefCell::new(DetailVirtCache::default());
+}
+
+fn detail_virt_item_key(item: &DetailTimelineItem, events: &[EventRecord]) -> String {
+    match item {
+        DetailTimelineItem::Day(label) => format!("day:{label}"),
+        DetailTimelineItem::Activity { key, .. } => format!("act:{key}"),
+        DetailTimelineItem::Event(idx) => events
+            .get(*idx)
+            .map(|ev| format!("ev:{}", event_stable_key(ev, *idx)))
+            .unwrap_or_else(|| format!("ev:{idx}")),
+    }
+}
+
+fn estimate_detail_text_height(text: &str, width: f32) -> f32 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        return 0.0;
+    }
+    let chars_per_line = ((width / 7.5).floor() as usize).max(16);
+    let lines = chars.div_ceil(chars_per_line);
+    (lines as f32 * 24.0 + 16.0).clamp(24.0, 4000.0)
+}
+
+fn estimate_detail_item_height(
+    item: &DetailTimelineItem,
+    events: &[EventRecord],
+    content_w: f32,
+    expanded_activities: &HashSet<u64>,
+) -> f32 {
+    match item {
+        DetailTimelineItem::Day(_) => 17.0,
+        DetailTimelineItem::Activity { key, steps } => {
+            if expanded_activities.contains(&hash_activity_key(key)) {
+                (44.0 + steps.len() as f32 * 44.0).min(4000.0)
+            } else {
+                44.0
+            }
+        }
+        DetailTimelineItem::Event(idx) => {
+            let Some(ev) = events.get(*idx) else { return 0.0 };
+            let text = ev.text.as_deref().unwrap_or("");
+            match ev.kind.as_str() {
+                "user" | "task" => (56.0 + estimate_detail_text_height(text, content_w * 0.82)).clamp(56.0, 2400.0),
+                "assistant" => (estimate_detail_text_height(text, content_w) + 12.0).clamp(32.0, 4000.0),
+                "approval" => 220.0,
+                "image" => 240.0,
+                "file" => 84.0,
+                "artifact" => 100.0,
+                "question" | "asking" => 180.0,
+                "system" | "note" => 30.0,
+                _ if !text.is_empty() => estimate_detail_text_height(text, content_w) + 8.0,
+                _ => 0.0,
+            }
+        }
+    }
+}
+
 /// Clears cached worker/session detail timeline data when hiding the window.
 pub(crate) fn clear_caches() {
     if let Some(slot) = DETAIL_TIMELINE_CACHE.get()
@@ -1269,13 +1433,14 @@ pub(crate) fn clear_caches() {
     {
         *guard = None;
     }
+    DETAIL_VIRT.with(|v| *v.borrow_mut() = DetailVirtCache::default());
 }
 
 fn cached_build_detail_timeline(events: &[EventRecord], now: f64) -> Arc<Vec<DetailTimelineItem>> {
     let key = DetailTimelineKey {
         len: events.len(),
-        first_id: events.first().map(EventRecord::id_key).unwrap_or_default(),
-        last_id: events.last().map(EventRecord::id_key).unwrap_or_default(),
+        first_id: events.first().map(|e| e.id_key().into_owned()).unwrap_or_default(),
+        last_id: events.last().map(|e| e.id_key().into_owned()).unwrap_or_default(),
         last_kind: events.last().map(|e| e.kind.clone()).unwrap_or_default(),
         last_text_len: events.last().and_then(|e| e.text.as_deref()).map(str::len).unwrap_or(0),
         day: day_key(now),
@@ -1943,264 +2108,326 @@ pub fn render_detail_page_responsive(
             timeline = timeline.child(empty_state("Nothing yet", "", t));
         }
 
-        for item in items.iter() {
-            match item {
-                DetailTimelineItem::Day(label) => {
-                    timeline = timeline.child(
-                        div()
-                            .self_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_3)
-                            .child(label.clone()),
-                    );
-                }
-                DetailTimelineItem::Activity { key, steps } => {
-                    timeline = timeline.child(render_detail_activity_group(app, key, steps, cx));
-                }
-                DetailTimelineItem::Event(idx) => {
-                    let idx = *idx;
-                    let ev = &detail.events[idx];
-                    let ev_key = event_stable_key(ev, idx);
-                    let is_flashed = detail.flash_key.as_deref() == Some(ev_key.as_str());
-                    let show_ts = detail.expanded_timestamps.contains(&ev_key) && ev.t > 0.0;
-                    let text = ev.text.as_deref().unwrap_or("");
+        let mut items_col = div().w_full().flex().flex_col().gap(px(DETAIL_ITEM_GAP));
+        let mut rendered_slots: Vec<(usize, String, f32, f32)> = Vec::new();
+        if !items.is_empty() {
+            let bounds = app.detail_scroll.bounds();
+            let vp_h = f32::from(bounds.size.height);
+            let content_w = {
+                let w = f32::from(bounds.size.width);
+                if w > 1.0 { w.clamp(240.0, 720.0) } else { 720.0 }
+            };
+            let width_bucket = (content_w / 32.0).round() as u32;
+            let scroll_y = f32::from(-app.detail_scroll.offset().y).max(0.0);
+            let scope = match &detail.kind {
+                DetailKind::Worker(id) => format!("worker:{id}"),
+                DetailKind::Session(pid) => format!("session:{pid}"),
+            };
+            let keys: Vec<String> = items.iter().map(|it| detail_virt_item_key(it, &detail.events)).collect();
+            let estimates: Vec<f32> = items
+                .iter()
+                .map(|it| estimate_detail_item_height(it, &detail.events, content_w, &app.state.expanded_activities))
+                .collect();
+            let (win_start, win_end, top_pad, bot_pad, slot_spans) = DETAIL_VIRT.with(|v| {
+                let mut cache = v.borrow_mut();
+                cache.sync(&scope, width_bucket, &keys, &estimates);
+                let (s, e, tp, bp) = cache.window_for(scroll_y, vp_h, detail.pinned);
+                let spans: Vec<(f32, f32)> = (s..e)
+                    .map(|si| {
+                        let top = cache.slot_top(si);
+                        let h = cache.heights.get(si).copied().unwrap_or(80.0);
+                        (top, top + h)
+                    })
+                    .collect();
+                (s, e, tp, bp, spans)
+            });
+            let is_detail_virtualized = win_start > 0 || win_end < keys.len();
+            items_col = items_col.pt(px(top_pad)).pb(px(bot_pad));
+            for (slot_idx, item) in items.iter().enumerate().take(win_end).skip(win_start) {
+                let (est_top, est_bot) = slot_spans[slot_idx - win_start];
+                let item_key = keys[slot_idx].clone();
+                let mut item_box = div().w_full().flex().flex_col();
+                match item {
+                    DetailTimelineItem::Day(label) => {
+                        item_box = item_box.child(
+                            div()
+                                .self_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_3)
+                                .child(label.clone()),
+                        );
+                    }
+                    DetailTimelineItem::Activity { key, steps } => {
+                        item_box = item_box.child(render_detail_activity_group(app, key, steps, cx));
+                    }
+                    DetailTimelineItem::Event(idx) => {
+                        let idx = *idx;
+                        let ev = &detail.events[idx];
+                        let ev_key = event_stable_key(ev, idx);
+                        let is_flashed = detail.flash_key.as_deref() == Some(ev_key.as_str());
+                        let show_ts = detail.expanded_timestamps.contains(&ev_key) && ev.t > 0.0;
+                        let text = ev.text.as_deref().unwrap_or("");
 
-                    match ev.kind.as_str() {
-                        "user" | "task" => {
-                            let is_pending = SeimeiApp::is_pending_detail_event(ev);
-                            let failed_msg = ev.extra.get("__failed").and_then(Value::as_str).map(String::from);
-                            let quote_preview = ev.str_field("quote").unwrap_or("");
-                            let (pic_items, _) = chat_view::event_pic_items(ev);
-                            let files: Vec<String> = ev
-                                .extra
-                                .get("files")
-                                .and_then(serde_json::Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|f| f["name"].as_str().map(String::from))
-                                .collect();
+                        match ev.kind.as_str() {
+                            "user" | "task" => {
+                                let is_pending = SeimeiApp::is_pending_detail_event(ev);
+                                let failed_msg = ev.extra.get("__failed").and_then(Value::as_str).map(String::from);
+                                let quote_preview = ev.str_field("quote").unwrap_or("");
+                                let (pic_items, _) = chat_view::event_pic_items(ev);
+                                let files: Vec<String> = ev
+                                    .extra
+                                    .get("files")
+                                    .and_then(serde_json::Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|f| f["name"].as_str().map(String::from))
+                                    .collect();
 
-                            let mut bubble = div()
-                                .id(ElementId::Name(SharedString::from(format!("det-ubub-{ev_key}"))))
-                                .self_end()
-                                .max_w(gpui::relative(0.88))
-                                .px(px(16.0))
-                                .py(px(11.0))
-                                .rounded_tl(px(M3Shape::LG_INC))
-                                .rounded_tr(px(M3Shape::LG_INC))
-                                .rounded_bl(px(M3Shape::LG_INC))
-                                .rounded_br(px(M3Shape::XS))
-                                .bg(t.primary_container)
-                                .text_color(t.on_primary_container)
-                                .text_size(px(15.0))
-                                .line_height(px(22.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0));
-                            if is_pending && failed_msg.is_none() {
-                                bubble = bubble.opacity(0.65);
+                                let mut bubble = div()
+                                    .id(ElementId::Name(SharedString::from(format!("det-ubub-{ev_key}"))))
+                                    .self_end()
+                                    .max_w(gpui::relative(0.88))
+                                    .px(px(16.0))
+                                    .py(px(11.0))
+                                    .rounded_tl(px(M3Shape::LG_INC))
+                                    .rounded_tr(px(M3Shape::LG_INC))
+                                    .rounded_bl(px(M3Shape::LG_INC))
+                                    .rounded_br(px(M3Shape::XS))
+                                    .bg(t.primary_container)
+                                    .text_color(t.on_primary_container)
+                                    .text_size(px(15.0))
+                                    .line_height(px(22.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0));
+                                if is_pending && failed_msg.is_none() {
+                                    bubble = bubble.opacity(0.65);
+                                }
+                                if is_flashed {
+                                    bubble = bubble.border_2().border_color(t.primary);
+                                }
+                                if !is_pending {
+                                    bubble = attach_detail_msg_handlers(bubble, ev_key.clone(), text.to_string(), cx);
+                                }
+                                if !quote_preview.is_empty() {
+                                    bubble = bubble.child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(M3Shape::SM))
+                                            .bg(t.on_primary_container.with_alpha(0.12))
+                                            .text_size(px(12.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(icon(Icon::Reply, 13.0, t.on_primary_container))
+                                            .child(quote_preview.to_string()),
+                                    );
+                                }
+                                if !pic_items.is_empty() {
+                                    bubble = bubble.child(chat_view::render_thumb_grid(
+                                        app,
+                                        pic_items,
+                                        &format!("det-uimg-{ev_key}"),
+                                        Some(112.0),
+                                        t,
+                                        cx,
+                                    ));
+                                }
+                                if !files.is_empty() {
+                                    let mut frow = div().flex().flex_wrap().gap(px(4.0));
+                                    for name in files {
+                                        frow = frow.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(t.on_primary_container.with_alpha(0.14))
+                                                .text_size(px(12.0))
+                                                .child(name),
+                                        );
+                                    }
+                                    bubble = bubble.child(frow);
+                                }
+                                if !text.is_empty() {
+                                    bubble = bubble.child(render_selectable_text(
+                                        text.to_string(),
+                                        format!("det-ubub-txt-{ev_key}"),
+                                        t.on_primary_container.with_alpha(0.24),
+                                    ));
+                                }
+
+                                let mut wrap = div().w_full().flex().flex_col().items_end().gap(px(3.0)).child(bubble);
+                                if let Some(err_str) = failed_msg {
+                                    let cid = ev.cid.clone().unwrap_or_default();
+                                    let cid_r = cid.clone();
+                                    let cid_e = cid.clone();
+                                    let cid_d = cid;
+                                    wrap = wrap.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .text_size(px(12.0))
+                                            .child(div().text_color(t.error).child(format!("Not sent: {err_str}")))
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(SharedString::from(format!(
+                                                        "pend-retry-{ev_key}"
+                                                    ))))
+                                                    .text_color(t.primary)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                                        app.retry_pending_detail_send(cid_r.clone(), window, cx);
+                                                    }))
+                                                    .child("Retry"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(SharedString::from(format!(
+                                                        "pend-edit-{ev_key}"
+                                                    ))))
+                                                    .text_color(t.text_2)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        app.edit_pending_detail_send(cid_e.clone(), cx);
+                                                    }))
+                                                    .child("Edit"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(SharedString::from(format!(
+                                                        "pend-del-{ev_key}"
+                                                    ))))
+                                                    .text_color(t.error)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        app.delete_pending_detail_send(cid_d.clone(), cx);
+                                                    }))
+                                                    .child("Delete"),
+                                            ),
+                                    );
+                                } else if show_ts {
+                                    wrap = wrap.child(
+                                        div()
+                                            .font(tabular_font())
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_3)
+                                            .child(clock_local(ev.t)),
+                                    );
+                                }
+                                item_box = item_box.child(wrap);
                             }
-                            if is_flashed {
-                                bubble = bubble.border_2().border_color(t.primary);
+                            "approval" => {
+                                item_box =
+                                    item_box.child(chat_view::render_approval_card_with_prefix(app, ev, "det", cx));
                             }
-                            if !is_pending {
-                                bubble = attach_detail_msg_handlers(bubble, ev_key.clone(), text.to_string(), cx);
+                            "image" => {
+                                item_box = item_box.child(chat_view::render_image_event(app, ev, cx));
                             }
-                            if !quote_preview.is_empty() {
-                                bubble = bubble.child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(M3Shape::SM))
-                                        .bg(t.on_primary_container.with_alpha(0.12))
-                                        .text_size(px(12.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(icon(Icon::Reply, 13.0, t.on_primary_container))
-                                        .child(quote_preview.to_string()),
-                                );
+                            "file" => {
+                                item_box = item_box.child(chat_view::render_file_event(ev, t));
                             }
-                            if !pic_items.is_empty() {
-                                bubble = bubble.child(chat_view::render_thumb_grid(
-                                    app,
-                                    pic_items,
-                                    &format!("det-uimg-{ev_key}"),
-                                    Some(112.0),
+                            "artifact" => {
+                                item_box = item_box.child(chat_view::render_artifact_card(ev, t, cx));
+                            }
+                            "system" | "note" => {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    let col = if ev.str_field("level") == Some("error")
+                                        || ev.str_field("tone") == Some("error")
+                                    {
+                                        t.error
+                                    } else {
+                                        t.text_3
+                                    };
+                                    item_box = item_box.child(
+                                        div()
+                                            .self_center()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(col)
+                                            .child(trimmed.to_string()),
+                                    );
+                                }
+                            }
+                            "question" | "asking" => {
+                                item_box = item_box.child(render_question_card(
+                                    &title,
+                                    text,
+                                    &format!("det-q-{ev_key}"),
                                     t,
+                                    app.freeze_motion,
+                                ));
+                            }
+                            "assistant" if !text.is_empty() => {
+                                let mut msg_wrap = attach_detail_msg_handlers(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!("det-amsg-{ev_key}"))))
+                                        .w_full()
+                                        .rounded(px(M3Shape::MD))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .when(is_flashed, |el| el.p(px(6.0)).bg(t.primary_container.with_alpha(0.32))),
+                                    ev_key.clone(),
+                                    text.to_string(),
+                                    cx,
+                                )
+                                .child(render_markdown(
+                                    text,
+                                    false,
+                                    &format!("det-{ev_key}"),
+                                    t,
+                                    &app.media,
+                                    cx,
+                                ));
+                                if show_ts {
+                                    msg_wrap = msg_wrap.child(
+                                        div()
+                                            .font(tabular_font())
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_3)
+                                            .child(clock_local(ev.t)),
+                                    );
+                                }
+                                item_box = item_box.child(msg_wrap);
+                            }
+                            _ if !text.is_empty() => {
+                                item_box = item_box.child(render_markdown(
+                                    text,
+                                    false,
+                                    &format!("det-{ev_key}"),
+                                    t,
+                                    &app.media,
                                     cx,
                                 ));
                             }
-                            if !files.is_empty() {
-                                let mut frow = div().flex().flex_wrap().gap(px(4.0));
-                                for name in files {
-                                    frow = frow.child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded_full()
-                                            .bg(t.on_primary_container.with_alpha(0.14))
-                                            .text_size(px(12.0))
-                                            .child(name),
-                                    );
-                                }
-                                bubble = bubble.child(frow);
-                            }
-                            if !text.is_empty() {
-                                bubble = bubble.child(render_selectable_text(
-                                    text.to_string(),
-                                    format!("det-ubub-txt-{ev_key}"),
-                                    t.on_primary_container.with_alpha(0.24),
-                                ));
-                            }
-
-                            let mut wrap = div().w_full().flex().flex_col().items_end().gap(px(3.0)).child(bubble);
-                            if let Some(err_str) = failed_msg {
-                                let cid = ev.cid.clone().unwrap_or_default();
-                                let cid_r = cid.clone();
-                                let cid_e = cid.clone();
-                                let cid_d = cid;
-                                wrap = wrap.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .text_size(px(12.0))
-                                        .child(div().text_color(t.error).child(format!("Not sent: {err_str}")))
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(SharedString::from(format!("pend-retry-{ev_key}"))))
-                                                .text_color(t.primary)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |app, _, window, cx| {
-                                                    app.retry_pending_detail_send(cid_r.clone(), window, cx);
-                                                }))
-                                                .child("Retry"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(SharedString::from(format!("pend-edit-{ev_key}"))))
-                                                .text_color(t.text_2)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.edit_pending_detail_send(cid_e.clone(), cx);
-                                                }))
-                                                .child("Edit"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(SharedString::from(format!("pend-del-{ev_key}"))))
-                                                .text_color(t.error)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.delete_pending_detail_send(cid_d.clone(), cx);
-                                                }))
-                                                .child("Delete"),
-                                        ),
-                                );
-                            } else if show_ts {
-                                wrap = wrap.child(
-                                    div()
-                                        .font(tabular_font())
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_3)
-                                        .child(clock_local(ev.t)),
-                                );
-                            }
-                            timeline = timeline.child(wrap);
+                            _ => {}
                         }
-                        "approval" => {
-                            timeline = timeline.child(chat_view::render_approval_card_with_prefix(app, ev, "det", cx));
-                        }
-                        "image" => {
-                            timeline = timeline.child(chat_view::render_image_event(app, ev, cx));
-                        }
-                        "file" => {
-                            timeline = timeline.child(chat_view::render_file_event(ev, t));
-                        }
-                        "artifact" => {
-                            timeline = timeline.child(chat_view::render_artifact_card(ev, t, cx));
-                        }
-                        "system" | "note" => {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                let col = if ev.str_field("level") == Some("error")
-                                    || ev.str_field("tone") == Some("error")
-                                {
-                                    t.error
-                                } else {
-                                    t.text_3
-                                };
-                                timeline = timeline.child(
-                                    div()
-                                        .self_center()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(col)
-                                        .child(trimmed.to_string()),
-                                );
-                            }
-                        }
-                        "question" | "asking" => {
-                            timeline = timeline.child(render_question_card(
-                                &title,
-                                text,
-                                &format!("det-q-{ev_key}"),
-                                t,
-                                app.freeze_motion,
-                            ));
-                        }
-                        "assistant" if !text.is_empty() => {
-                            let mut msg_wrap = attach_detail_msg_handlers(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!("det-amsg-{ev_key}"))))
-                                    .w_full()
-                                    .rounded(px(M3Shape::MD))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .when(is_flashed, |el| el.p(px(6.0)).bg(t.primary_container.with_alpha(0.32))),
-                                ev_key.clone(),
-                                text.to_string(),
-                                cx,
-                            )
-                            .child(render_markdown(
-                                text,
-                                false,
-                                &format!("det-{ev_key}"),
-                                t,
-                                &app.media,
-                                cx,
-                            ));
-                            if show_ts {
-                                msg_wrap = msg_wrap.child(
-                                    div()
-                                        .font(tabular_font())
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_3)
-                                        .child(clock_local(ev.t)),
-                                );
-                            }
-                            timeline = timeline.child(msg_wrap);
-                        }
-                        _ if !text.is_empty() => {
-                            timeline = timeline.child(render_markdown(
-                                text,
-                                false,
-                                &format!("det-{ev_key}"),
-                                t,
-                                &app.media,
-                                cx,
-                            ));
-                        }
-                        _ => {}
                     }
                 }
+                rendered_slots.push((slot_idx, item_key, est_top, est_bot));
+                items_col = items_col.child(item_box);
             }
+            items_col = items_col.on_children_prepainted(move |bounds, window, _| {
+                let mut delta_any = 0.0_f32;
+                DETAIL_VIRT.with(|v| {
+                    let mut cache = v.borrow_mut();
+                    for ((slot_idx, key, _, _), b) in rendered_slots.iter().zip(bounds.iter()) {
+                        let measured = f32::from(b.size.height);
+                        delta_any += cache.record_measured(*slot_idx, key, measured);
+                    }
+                });
+                if is_detail_virtualized && delta_any.abs() > 0.5 {
+                    window.request_animation_frame();
+                }
+            });
+            timeline = timeline.child(items_col);
         }
 
         if !detail.live.is_empty() {
@@ -3094,5 +3321,32 @@ mod tests {
         assert_eq!(live_swarms.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["s1", "s2"]);
         assert_eq!(finished_swarms.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["s3", "s4"]);
         assert!(!crate::state::UiState::default().agents_finished_open);
+    }
+
+    #[test]
+    fn detail_virtual_window_stays_bounded_and_preserves_total_height() {
+        let mut cache = DetailVirtCache::default();
+        let keys: Vec<String> = (0..300).map(|i| format!("ev:{i}")).collect();
+        let estimates = vec![80.0_f32; keys.len()];
+        let scope = "worker:w1";
+        cache.sync(scope, 20, &keys, &estimates);
+        let (start, end, top_pad, bot_pad) = cache.window_for(0.0, 480.0, false);
+        assert_eq!(start, 0);
+        assert!(end > 0 && end < keys.len() && end < 100);
+        assert_eq!(top_pad, 0.0);
+        assert!(bot_pad > 0.0);
+
+        let (tail_start, tail_end, tail_top, tail_bot) = cache.window_for(0.0, 0.0, true);
+        assert_eq!(tail_end, keys.len());
+        assert!(tail_start > 0);
+        assert!(tail_top > 0.0);
+        assert_eq!(tail_bot, 0.0);
+
+        // Measured heights persist across syncs and survive a scope switch by resetting.
+        cache.record_measured(0, &keys[0], 123.0);
+        cache.sync(scope, 20, &keys, &estimates);
+        assert!((cache.heights[0] - 123.0).abs() < 0.01);
+        cache.sync("worker:w2", 20, &keys, &estimates);
+        assert!((cache.heights[0] - 80.0).abs() < 0.01);
     }
 }

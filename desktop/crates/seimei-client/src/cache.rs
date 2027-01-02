@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +24,14 @@ pub const KEEP_CHAT: usize = 300;
 pub const KEEP_PAGES: usize = 20;
 const KEEP_SESSION_SEEN: usize = 500;
 pub const CHAT_CACHE_DEBOUNCE: Duration = Duration::from_millis(2500);
+pub const PAGE_CACHE_DEBOUNCE: Duration = Duration::from_millis(2500);
 const KEPT_FOR_MS: u64 = 4 * 3600 * 1000;
+
+/// Returns the bounded tail of `events` kept by disposable chat and page caches.
+pub fn tail_events(events: &[EventRecord]) -> Arc<[EventRecord]> {
+    let start = events.len().saturating_sub(KEEP_CHAT);
+    Arc::from(&events[start..])
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CachedChat {
@@ -269,7 +277,7 @@ pub fn write_cached_chat(dir: &Path, events: &[EventRecord]) {
     if let Ok(bytes) = serde_json::to_vec(&cached) {
         let _ = fs::create_dir_all(dir);
         // Conversation history is private to the user (0600 on Unix).
-        let _ = crate::util::write(&dir.join("chat-cache.json"), &bytes, true);
+        let _ = crate::util::write_atomic(&dir.join("chat-cache.json"), &bytes, true, false);
     }
 }
 
@@ -342,9 +350,11 @@ fn write_page_index(dir: &Path, index: &HashMap<String, u64>) {
     let pdir = pages_dir(dir);
     if let Ok(bytes) = serde_json::to_vec(index) {
         let _ = fs::create_dir_all(&pdir);
-        let _ = crate::util::write(&pdir.join("index.json"), &bytes, true);
+        let _ = crate::util::write_atomic(&pdir.join("index.json"), &bytes, true, false);
     }
 }
+
+static PAGE_INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn read_cached_page(dir: &Path, key: &str) -> Option<CachedPage> {
     if key.is_empty() {
@@ -369,7 +379,8 @@ pub fn write_cached_page(dir: &Path, key: &str, meta: Value, events: &[EventReco
     let start = events.len().saturating_sub(KEEP_CHAT);
     let cached = CachedPageRef { at, meta: &meta, events: &events[start..] };
     let Ok(bytes) = serde_json::to_vec(&cached) else { return };
-    let _ = crate::util::write(&pdir.join(page_filename(key)), &bytes, true);
+    let _index_guard = PAGE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = crate::util::write_atomic(&pdir.join(page_filename(key)), &bytes, true, false);
 
     let mut index = read_page_index(dir);
     index.insert(key.to_string(), at);
@@ -384,8 +395,80 @@ pub fn write_cached_page(dir: &Path, key: &str, meta: Value, events: &[EventReco
     write_page_index(dir, &index);
 }
 
-pub async fn write_cached_page_async(dir: PathBuf, key: String, meta: Value, events: Vec<EventRecord>) {
-    let _ = tokio::task::spawn_blocking(move || write_cached_page(&dir, &key, meta, &events)).await;
+type PendingPageWrite = (PathBuf, Value, Arc<[EventRecord]>);
+
+/// Debounced coalescing writer for worker/thread/session detail pages, one pending snapshot per key.
+#[derive(Clone, Default)]
+pub struct PageCacheWriter {
+    pending: Arc<Mutex<HashMap<String, PendingPageWrite>>>,
+    notify: Arc<Notify>,
+    worker_started: Arc<AtomicBool>,
+}
+
+impl PageCacheWriter {
+    /// Schedules a debounced write on `handle` (2.5s after the last call).
+    pub fn schedule(
+        &self,
+        handle: &tokio::runtime::Handle,
+        dir: PathBuf,
+        key: String,
+        meta: Value,
+        events: Arc<[EventRecord]>,
+    ) {
+        self.schedule_with_debounce(handle, PAGE_CACHE_DEBOUNCE, dir, key, meta, events);
+    }
+
+    fn schedule_with_debounce(
+        &self,
+        handle: &tokio::runtime::Handle,
+        debounce: Duration,
+        dir: PathBuf,
+        key: String,
+        meta: Value,
+        events: Arc<[EventRecord]>,
+    ) {
+        self.pending.lock().unwrap().insert(key, (dir, meta, events));
+        if !self.worker_started.swap(true, Ordering::AcqRel) {
+            let pending = self.pending.clone();
+            let notify = self.notify.clone();
+            handle.spawn(async move {
+                loop {
+                    notify.notified().await;
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(debounce) => break,
+                            _ = notify.notified() => continue,
+                        }
+                    }
+                    let jobs: Vec<(String, PendingPageWrite)> = {
+                        let mut guard = pending.lock().unwrap();
+                        std::mem::take(&mut *guard).into_iter().collect()
+                    };
+                    if jobs.is_empty() {
+                        continue;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (key, (dir, meta, events)) in jobs {
+                            write_cached_page(&dir, &key, meta, &events);
+                        }
+                    })
+                    .await;
+                }
+            });
+        }
+        self.notify.notify_one();
+    }
+
+    /// Synchronously flushes all pending page writes (for app quit).
+    pub fn flush(&self) {
+        let jobs: Vec<(String, PendingPageWrite)> = {
+            let mut guard = self.pending.lock().unwrap();
+            std::mem::take(&mut *guard).into_iter().collect()
+        };
+        for (key, (dir, meta, events)) in jobs {
+            write_cached_page(&dir, &key, meta, &events);
+        }
+    }
 }
 
 pub fn clear_cached_pages(dir: &Path) {
@@ -442,12 +525,17 @@ pub fn read_prefs(dir: &Path) -> UiPrefs {
 pub fn write_prefs(dir: &Path, prefs: &UiPrefs) {
     if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
         let _ = fs::create_dir_all(dir);
-        let _ = crate::util::write(&dir.join("ui-prefs.json"), &bytes, false);
+        let _ = crate::util::write_atomic(&dir.join("ui-prefs.json"), &bytes, false, false);
     }
 }
 
+static PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn write_prefs_async(handle: &tokio::runtime::Handle, dir: PathBuf, prefs: UiPrefs) {
-    handle.spawn_blocking(move || write_prefs(&dir, &prefs));
+    handle.spawn_blocking(move || {
+        let _guard = PREFS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        write_prefs(&dir, &prefs);
+    });
 }
 
 #[cfg(test)]
@@ -591,6 +679,68 @@ mod tests {
 
         clear_cached_pages(&dir);
         assert!(read_cached_page(&dir, "worker:latest").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn page_cache_writer_debounces_and_coalesces_per_key() {
+        let dir = temp_test_dir("page-writer");
+        let writer = PageCacheWriter::default();
+        let handle = tokio::runtime::Handle::current();
+        let debounce = Duration::from_millis(40);
+
+        writer.schedule_with_debounce(
+            &handle,
+            debounce,
+            dir.clone(),
+            "worker:w1".into(),
+            serde_json::json!({"name": "first"}),
+            Arc::from(Vec::<EventRecord>::new()),
+        );
+        writer.schedule_with_debounce(
+            &handle,
+            debounce,
+            dir.clone(),
+            "worker:w1".into(),
+            serde_json::json!({"name": "second"}),
+            Arc::from(Vec::<EventRecord>::new()),
+        );
+        writer.schedule_with_debounce(
+            &handle,
+            debounce,
+            dir.clone(),
+            "worker:w2".into(),
+            serde_json::json!({"name": "other"}),
+            Arc::from(Vec::<EventRecord>::new()),
+        );
+        assert_eq!(writer.pending.lock().unwrap().len(), 2, "rapid updates coalesce to one pending snapshot per key");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let w1 = read_cached_page(&dir, "worker:w1");
+            let w2 = read_cached_page(&dir, "worker:w2");
+            if let (Some(w1), Some(w2)) = (w1, w2) {
+                assert_eq!(w1.meta["name"], "second");
+                assert_eq!(w2.meta["name"], "other");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "debounced page writes did not land");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // flush() writes pending snapshots immediately.
+        writer.schedule_with_debounce(
+            &handle,
+            Duration::from_secs(60),
+            dir.clone(),
+            "worker:w3".into(),
+            serde_json::json!({"name": "flush"}),
+            Arc::from(Vec::<EventRecord>::new()),
+        );
+        writer.flush();
+        assert_eq!(read_cached_page(&dir, "worker:w3").unwrap().meta["name"], "flush");
+        assert_eq!(writer.pending.lock().unwrap().len(), 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

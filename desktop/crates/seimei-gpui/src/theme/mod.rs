@@ -39,6 +39,13 @@ type ThemeCacheKey = (String, bool, Option<String>, Option<String>);
 static RESOLVED_THEME_CACHE: LazyLock<Mutex<HashMap<ThemeCacheKey, SeimeiTheme>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Clears resolved custom/seed themes retained across hidden windows and logouts.
+pub(crate) fn clear_resolved_theme_cache() {
+    if let Ok(mut cache) = RESOLVED_THEME_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 pub const BUILTIN_THEMES: [&str; 5] = ["catppuccin", "rose-pine", "gruvbox", "nord", "material-you"];
 pub const DEFAULT_MATERIAL_SEED: &str = "#6750a4";
 pub const CURATED_MATERIAL_SEEDS: [&str; 6] = ["#6750a4", "#006a6a", "#1a73e8", "#386a20", "#8b5000", "#984061"];

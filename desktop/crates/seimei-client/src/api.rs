@@ -2,8 +2,10 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -82,21 +84,23 @@ fn desktop_default_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-fn build_http_clients() -> (reqwest::Client, reqwest::Client) {
-    let http = reqwest::Client::builder()
-        .user_agent(crate::util::AGENT)
-        .default_headers(desktop_default_headers())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("reqwest client builds");
-    let http_unbounded = reqwest::Client::builder()
-        .user_agent(crate::util::AGENT)
-        .default_headers(desktop_default_headers())
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .expect("unbounded reqwest client builds");
-    (http, http_unbounded)
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> &'static reqwest::Client {
+    SHARED_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(crate::util::AGENT)
+            .default_headers(desktop_default_headers())
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .expect("reqwest client builds")
+    })
+}
+
+/// Builds the process-wide HTTP client ahead of the first authenticated request.
+pub fn warm_http_client() {
+    let _ = shared_http_client();
 }
 
 #[derive(Clone)]
@@ -105,7 +109,6 @@ pub struct SeimeiClient {
     origin: Option<String>,
     auth: AuthMode,
     http: reqwest::Client,
-    http_unbounded: reqwest::Client,
 }
 
 /// Percent-encodes a query-string value (form-urlencoding).
@@ -162,8 +165,12 @@ impl SeimeiClient {
     pub fn new(base: String, auth: AuthMode) -> Self {
         let base = base.trim_end_matches('/').to_string();
         let origin = origin_for_base(&base);
-        let (http, http_unbounded) = build_http_clients();
-        SeimeiClient { base, origin, auth, http, http_unbounded }
+        let http = shared_http_client().clone();
+        SeimeiClient { base, origin, auth, http }
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub fn base(&self) -> &str {
@@ -196,9 +203,12 @@ impl SeimeiClient {
     /// Logs in with a password and returns a cookie-authenticated client on success.
     pub async fn login_password(base: &str, password: &str) -> Result<Self, ApiError> {
         let base = base.trim_end_matches('/').to_string();
-        let (http, http_unbounded) = build_http_clients();
+        let http = shared_http_client().clone();
         let origin = origin_for_base(&base);
-        let mut req = http.post(format!("{base}/api/auth/password")).json(&json!({ "password": password }));
+        let mut req = http
+            .post(format!("{base}/api/auth/password"))
+            .timeout(REQUEST_TIMEOUT)
+            .json(&json!({ "password": password }));
         if let Some(ref orig) = origin {
             req = req.header("Origin", orig);
         }
@@ -226,7 +236,7 @@ impl SeimeiClient {
             Some(c) => AuthMode::cookie(c),
             None => AuthMode::none(),
         };
-        Ok(SeimeiClient { base, origin, auth, http, http_unbounded })
+        Ok(SeimeiClient { base, origin, auth, http })
     }
 
     fn apply_auth(req: reqwest::RequestBuilder, hdr: &Option<(&'static str, String)>) -> reqwest::RequestBuilder {
@@ -262,10 +272,12 @@ impl SeimeiClient {
         serde_json::from_value(v[key].take()).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
-    async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, ApiError> {
+    async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Bytes, ApiError> {
         let url = self.url(path);
         let hdr = self.auth.auth_header();
-        let mut req = self.with_origin(Self::apply_auth(self.http.request(method.clone(), &url), &hdr), &method);
+        let mut req = self
+            .with_origin(Self::apply_auth(self.http.request(method.clone(), &url), &hdr), &method)
+            .timeout(REQUEST_TIMEOUT);
         if let Some(b) = &body {
             req = req.header("Content-Type", "application/json").json(b);
         }
@@ -275,7 +287,7 @@ impl SeimeiClient {
         if !(200..300).contains(&status) {
             return Err(status_error(status, &bytes));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     /// Fetches authenticated response bytes with no 60s total timeout (for large downloads and exports).
@@ -290,7 +302,7 @@ impl SeimeiClient {
     ) -> Result<Vec<u8>, ApiError> {
         let (url, send_auth) = self.resolve_url(path_or_rel);
         let hdr = if send_auth { self.auth.auth_header() } else { None };
-        let mut req = self.http_unbounded.get(&url);
+        let mut req = self.http.get(&url);
         if let Some((k, v)) = &hdr {
             req = req.header(*k, v);
         }
@@ -310,7 +322,7 @@ impl SeimeiClient {
     pub async fn download_to_file(&self, path_or_rel: &str, dest_path: &Path) -> Result<u64, ApiError> {
         let (url, send_auth) = self.resolve_url(path_or_rel);
         let hdr = if send_auth { self.auth.auth_header() } else { None };
-        let mut req = self.http_unbounded.get(&url);
+        let mut req = self.http.get(&url);
         if let Some((k, v)) = &hdr {
             req = req.header(*k, v);
         }
@@ -366,7 +378,7 @@ impl SeimeiClient {
     }
 
     pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
-        self.request_bytes(Method::GET, path, None).await
+        Ok(self.request_bytes(Method::GET, path, None).await?.to_vec())
     }
 
     pub async fn post_json<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, ApiError> {
@@ -399,10 +411,10 @@ impl SeimeiClient {
         content_type: &str,
         body: Vec<u8>,
         extra_header: Option<(&str, &str)>,
-    ) -> Result<Vec<u8>, ApiError> {
+    ) -> Result<Bytes, ApiError> {
         let url = self.url(path);
         let hdr = self.auth.auth_header();
-        let req = self.http_unbounded.post(&url).header("Content-Type", content_type).body(body);
+        let req = self.http.post(&url).header("Content-Type", content_type).body(body);
         let mut req = self.with_origin(Self::apply_auth(req, &hdr), &Method::POST);
         if let Some((k, v)) = extra_header {
             req = req.header(k, v);
@@ -413,7 +425,7 @@ impl SeimeiClient {
         if !(200..300).contains(&status) {
             return Err(status_error(status, &bytes));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     pub async fn upload_file(&self, name: &str, data: Vec<u8>) -> Result<UploadResponse, ApiError> {

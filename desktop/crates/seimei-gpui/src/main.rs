@@ -320,9 +320,12 @@ fn install_panic_log_hook(data_dir: std::path::PathBuf) {
 fn main() {
     memory::configure_allocator();
     configure_font_rasterization_env();
-    let CliLaunch { cfg, hidden } = parse_args();
-    let data_dir = seimei_client::cache::default_data_dir();
+    let CliLaunch { mut cfg, hidden } = parse_args();
+    let data_dir = cfg.data_dir.clone().unwrap_or_else(seimei_client::cache::default_data_dir);
+    cfg.data_dir = Some(data_dir.clone());
     install_panic_log_hook(data_dir.clone());
+    // Build the shared reqwest client (OS root cert loading) off the UI thread before first paint.
+    let _ = std::thread::Builder::new().name("seimei-http-warm".into()).spawn(seimei_client::api::warm_http_client);
 
     // Enforce single-instance per data dir before booting GPUI so a second launch exits immediately.
     let instance_guard = if std::env::var_os("SEIMEI_ALLOW_MULTI").is_some() {
@@ -360,7 +363,9 @@ fn main() {
         let host_quit = host.clone();
         let rt_quit = rt.clone();
         cx.on_app_quit(move |_| {
+            app::chat_actions::audio::stop_all_audio();
             rt_quit.flush_chat_cache();
+            rt_quit.flush_page_cache();
             host_quit.shutdown();
             async {}
         })
@@ -403,6 +408,7 @@ fn main() {
                             }
                         });
                     }
+                    Ok(HostEvent::AutostartChanged { .. }) => {}
                     Ok(HostEvent::Quit) => {
                         cx.update(|cx| {
                             slot_loop.borrow_mut().take();

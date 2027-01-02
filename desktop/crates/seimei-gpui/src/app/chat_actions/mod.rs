@@ -9,7 +9,7 @@ pub mod media_prep;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, Entity, Focusable, KeyDownEvent, Window, point, px};
@@ -52,6 +52,12 @@ static AUDIO_POLL_RUNNING: AtomicBool = AtomicBool::new(false);
 static VOICE_POLL_RUNNING: AtomicBool = AtomicBool::new(false);
 static ASR_POLL_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// UI-visible composer state: `(non_empty, slash_query_active)`.
+pub(crate) fn composer_ui_key(text: &str) -> (bool, bool) {
+    let slash = text.strip_prefix('/').is_some_and(|rest| !rest.chars().any(char::is_whitespace));
+    (!text.is_empty(), slash)
+}
+
 pub(crate) fn is_call_row_expanded(key: &str) -> bool {
     EXPANDED_CALL_ROWS.get_or_init(Default::default).lock().map(|s| s.contains(key)).unwrap_or(false)
 }
@@ -61,6 +67,30 @@ pub(crate) fn toggle_call_row_expanded(key: String) {
         && !s.remove(&key)
     {
         s.insert(key);
+    }
+}
+
+/// Clears transient chat/attachment state pinned across hidden windows or logouts.
+pub(crate) fn clear_static_caches() {
+    if let Some(slot) = PENDING_PAYLOADS.get()
+        && let Ok(mut map) = slot.lock()
+    {
+        map.clear();
+    }
+    if let Some(slot) = EXPANDED_CALL_ROWS.get()
+        && let Ok(mut set) = slot.lock()
+    {
+        set.clear();
+    }
+    if let Some(slot) = ATT_PREVIEW_PATHS.get()
+        && let Ok(mut map) = slot.lock()
+    {
+        map.clear();
+    }
+    if let Some(slot) = UPLOADING_FILES.get()
+        && let Ok(mut files) = slot.lock()
+    {
+        files.clear();
     }
 }
 
@@ -620,6 +650,7 @@ impl SeimeiApp {
     pub(crate) fn restore_chat_draft(&mut self, cx: &mut Context<Self>) {
         let path = self.chat_draft_path();
         let saved = std::fs::read_to_string(&path).unwrap_or_default();
+        self.composer_ui_state = composer_ui_key(&saved);
         self.composer_input.update(cx, |i, cx| i.set_value(saved, cx));
         self.state.chat_draft_saved_at = Some(Instant::now());
     }
@@ -763,11 +794,14 @@ impl SeimeiApp {
             *d = None;
         }
         if cmd.args.is_empty() && run_if_no_args {
-            self.composer_input.update(cx, |i, cx| i.set_value(format!("/{}", cmd.name), cx));
+            let fill = format!("/{}", cmd.name);
+            self.composer_ui_state = composer_ui_key(&fill);
+            self.composer_input.update(cx, |i, cx| i.set_value(fill, cx));
             self.send_chat_message(window, cx);
             return;
         }
         let fill = if cmd.args.is_empty() { format!("/{}", cmd.name) } else { format!("/{} ", cmd.name) };
+        self.composer_ui_state = composer_ui_key(&fill);
         self.composer_input.update(cx, |i, cx| i.set_value(fill, cx));
         let focus = self.composer_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -841,6 +875,7 @@ impl SeimeiApp {
         };
 
         self.composer_input.update(cx, |i, cx| i.clear(cx));
+        self.composer_ui_state = (false, false);
         self.clear_persisted_chat_draft();
         self.state.slash_active = 0;
         self.state.slash_dismissed = false;
@@ -917,7 +952,7 @@ impl SeimeiApp {
                         for key in ["event", "reply"] {
                             if let Some(ev_val) = val.get(key)
                                 && let Some(rec) = EventRecord::from_value(ev_val.clone())
-                                && (rec.id == 0 || !app.state.events.iter().any(|e| e.id == rec.id))
+                                && (rec.id == 0 || !app.state.events.iter().rev().any(|e| e.id == rec.id))
                             {
                                 if rec.id > app.state.last_id {
                                     app.state.last_id = rec.id;
@@ -976,6 +1011,7 @@ impl SeimeiApp {
             if !p.text.is_empty() {
                 let cur = self.composer_input.read(cx).value().to_string();
                 let next = if cur.is_empty() { p.text } else { format!("{}\n{cur}", p.text) };
+                self.composer_ui_state = composer_ui_key(&next);
                 self.composer_input.update(cx, |i, cx| i.set_value(next, cx));
                 self.schedule_save_chat_draft(cx);
             }
@@ -1324,8 +1360,7 @@ impl SeimeiApp {
                         app.state.events = older;
                         app.state.events_rev = app.state.events_rev.wrapping_add(1);
                         if target_thread.is_none() {
-                            app.runtime
-                                .schedule_chat_cache(app.data_dir.clone(), Arc::from(app.state.events.as_slice()));
+                            app.runtime.schedule_chat_cache(app.data_dir.clone(), &app.state.events);
                         }
                         if !imgs.is_empty() {
                             app.prefetch_media(imgs, cx);
@@ -1367,12 +1402,13 @@ impl SeimeiApp {
 
         // If the target event belongs to a compacted turn, expand that turn's final message trace.
         let mut resolved_id = event_id;
-        if let Some(ev) = self.state.events.iter().find(|e| e.id == event_id)
+        if let Some(ev) = self.state.events.iter().rev().find(|e| e.id == event_id)
             && let Some(tid) = ev.turn_id
             && let Some(final_id) = self
                 .state
                 .events
                 .iter()
+                .rev()
                 .find(|e| e.kind == "turn_done" && (e.turn_id == Some(tid) || e.merged_turn_ids.contains(&tid)))
                 .and_then(|e| e.u64_field("final_id"))
         {
@@ -1817,6 +1853,13 @@ impl SeimeiApp {
                 cx.notify();
                 playing
             } else {
+                if let Some(st) = &mut app.state.audio_playing
+                    && st.playing
+                {
+                    st.playing = false;
+                    st.elapsed_secs = st.duration_secs.max(st.elapsed_secs);
+                    cx.notify();
+                }
                 false
             }
         });
