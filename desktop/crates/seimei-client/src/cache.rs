@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +25,9 @@ pub const KEEP_PAGES: usize = 20;
 const KEEP_SESSION_SEEN: usize = 500;
 pub const CHAT_CACHE_DEBOUNCE: Duration = Duration::from_millis(2500);
 pub const PAGE_CACHE_DEBOUNCE: Duration = Duration::from_millis(2500);
+pub const DISK_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const DISK_CACHE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
 const KEPT_FOR_MS: u64 = 4 * 3600 * 1000;
 
 /// Returns the bounded tail of `events` kept by disposable chat and page caches.
@@ -475,6 +478,79 @@ pub fn clear_cached_pages(dir: &Path) {
     let _ = fs::remove_dir_all(pages_dir(dir));
 }
 
+/// Summary returned by [`prune_disk_caches`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskPruneStats {
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+/// Prunes `data_dir/{media,artifacts}` to at most 256 MiB / 14 days and cleans stale `att-preview-*.img` files.
+pub fn prune_disk_caches(data_dir: &Path, prune_all_att_previews: bool) -> DiskPruneStats {
+    prune_disk_caches_with_limits(data_dir, DISK_CACHE_MAX_BYTES, DISK_CACHE_MAX_AGE, prune_all_att_previews)
+}
+
+/// Prunes `data_dir/{media,artifacts}` under explicit byte and age budgets.
+pub fn prune_disk_caches_with_limits(
+    data_dir: &Path,
+    max_bytes: u64,
+    max_age: Duration,
+    prune_all_att_previews: bool,
+) -> DiskPruneStats {
+    let now = SystemTime::now();
+    let mut stats = DiskPruneStats::default();
+    let mut kept: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
+    for sub in ["media", "artifacts"] {
+        let dir = data_dir.join(sub);
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+
+            let is_att_preview = sub == "media" && name_str.starts_with("att-preview-") && name_str.ends_with(".img");
+            let is_stale_tmp = (name_str.ends_with(".tmp") || name_str.ends_with(".part")) && age >= STALE_TEMP_AGE;
+            let drop_att = is_att_preview && (prune_all_att_previews || age >= STALE_TEMP_AGE);
+
+            if drop_att || is_stale_tmp || age >= max_age {
+                if fs::remove_file(&path).is_ok() {
+                    stats.removed_files += 1;
+                    stats.removed_bytes = stats.removed_bytes.saturating_add(size);
+                }
+                continue;
+            }
+            kept.push((path, size, mtime));
+        }
+    }
+
+    let mut total_bytes: u64 = kept.iter().map(|(_, sz, _)| *sz).sum();
+    if total_bytes > max_bytes {
+        // Evict oldest files first until total size fits within the budget.
+        kept.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        for (path, size, _) in kept {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+                stats.removed_files += 1;
+                stats.removed_bytes = stats.removed_bytes.saturating_add(size);
+            }
+        }
+    }
+    stats.kept_bytes = total_bytes;
+    stats
+}
+
 /// Persisted server URL and optional session cookie (never a plaintext password).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSession {
@@ -787,6 +863,45 @@ mod tests {
         // AuthMode::cookie_value exposes the stored cookie pair cleanly.
         assert_eq!(crate::auth::AuthMode::none().cookie_value(), None);
         assert_eq!(crate::auth::AuthMode::cookie("seimei=abc".into()).cookie_value(), Some("seimei=abc".into()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_pruner_cleans_att_previews_and_enforces_size_and_age_caps() {
+        let dir = temp_test_dir("disk-prune");
+        let media = dir.join("media");
+        let artifacts = dir.join("artifacts");
+        fs::create_dir_all(&media).unwrap();
+        fs::create_dir_all(&artifacts).unwrap();
+
+        let preview = media.join("att-preview-1.img");
+        let old_media = media.join("a-old.png");
+        let mid_art = artifacts.join("b-mid.html");
+        let new_media = media.join("c-new.png");
+
+        fs::write(&preview, vec![1u8; 32]).unwrap();
+        fs::write(&old_media, vec![2u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&mid_art, vec![3u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&new_media, vec![4u8; 100]).unwrap();
+
+        // Budget of 150 bytes keeps only the newest 100-byte file and removes att-preview-1.img.
+        let stats = prune_disk_caches_with_limits(&dir, 150, Duration::from_secs(3600), true);
+        assert_eq!(stats.removed_files, 3);
+        assert_eq!(stats.removed_bytes, 232);
+        assert_eq!(stats.kept_bytes, 100);
+        assert!(!preview.exists());
+        assert!(!old_media.exists());
+        assert!(!mid_art.exists());
+        assert!(new_media.exists());
+
+        // Zero max_age prunes even freshly written files.
+        let stats2 = prune_disk_caches_with_limits(&dir, 1024, Duration::ZERO, false);
+        assert_eq!(stats2.removed_files, 1);
+        assert_eq!(stats2.kept_bytes, 0);
+        assert!(!new_media.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

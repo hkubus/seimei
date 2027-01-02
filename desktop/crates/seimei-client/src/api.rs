@@ -1,8 +1,9 @@
 //! Async HTTP client for seimei's REST API.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -337,9 +338,13 @@ impl SeimeiClient {
         {
             tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Network(e.to_string()))?;
         }
-        let tmp_path = dest_path
-            .with_extension(format!("{}.part", dest_path.extension().and_then(|e| e.to_str()).unwrap_or("tmp")));
-        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let tmp_path = unique_part_path(dest_path);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
         let mut total: u64 = 0;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -729,6 +734,18 @@ impl SeimeiClient {
     }
 }
 
+fn unique_part_path(dest_path: &Path) -> PathBuf {
+    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = dest_path.file_name().and_then(|n| n.to_str()).unwrap_or("download");
+    let part_name = format!(".{name}.{pid}.{seq}.part");
+    match dest_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
+        _ => PathBuf::from(part_name),
+    }
+}
+
 fn send_payload(text: Option<&str>, files: Option<&[String]>) -> Value {
     let mut body = json!({});
     if let Some(t) = text {
@@ -870,6 +887,41 @@ mod tests {
         assert_eq!(got, b"raw-media");
         let raw_req2 = req_handle2.await.unwrap();
         assert!(raw_req2.to_ascii_lowercase().contains("cookie: seimei=tok456\r\n"));
+    }
+
+    #[tokio::test]
+    async fn download_to_file_uses_unique_part_paths_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!("seimei-client-part-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("same.bin");
+        let p1 = unique_part_path(&dest);
+        let p2 = unique_part_path(&dest);
+        assert_ne!(p1, p2, "concurrent downloads must use distinct .part paths");
+        assert!(p1.to_string_lossy().ends_with(".part"));
+        assert!(p2.to_string_lossy().ends_with(".part"));
+
+        let (base1, h1) = spawn_one_shot_server("200 OK", b"payload-one-111111").await;
+        let (base2, h2) = spawn_one_shot_server("200 OK", b"payload-two-222222").await;
+        let c1 = SeimeiClient::new(base1, AuthMode::none());
+        let c2 = SeimeiClient::new(base2, AuthMode::none());
+
+        let (r1, r2) = tokio::join!(c1.download_to_file("api/export", &dest), c2.download_to_file("api/export", &dest));
+        assert_eq!(r1.expect("first download ok"), 18);
+        assert_eq!(r2.expect("second download ok"), 18);
+        let _ = (h1.await, h2.await);
+
+        let final_bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            final_bytes == b"payload-one-111111" || final_bytes == b"payload-two-222222",
+            "atomic rename must leave one intact file, got {final_bytes:?}"
+        );
+        let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty(), "expected no leftover .part files");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
