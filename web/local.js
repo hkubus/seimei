@@ -13,6 +13,8 @@ function downloadFile(path, name) {
   a.remove();
 }
 
+const WINDOW_LINES = 400;
+
 function showTextSheet(info, start, end) {
   const head = el('div', 'local-head');
   const titleBox = el('div', 'local-title');
@@ -31,18 +33,92 @@ function showTextSheet(info, start, end) {
   actions.append(copy, dl);
   head.append(titleBox, actions);
 
-  const code = el('div', 'local-code');
-  let target = null;
+  const lines = info.lines || [];
+  const total = lines.length;
   const lo = start || 0;
   const hi = end >= lo ? end : lo;
-  info.lines.forEach((line, idx) => {
-    const n = idx + 1;
-    const hit = lo > 0 && n >= lo && n <= hi;
-    const row = el('div', hit ? 'local-line hl' : 'local-line');
-    row.append(el('span', 'local-ln', String(n)), el('span', 'local-txt', line || ' '));
-    if (hit && !target) target = row;
-    code.append(row);
-  });
+
+  // Render at most WINDOW_LINES synchronously so 15k-line files never stall the sheet open.
+  let winStart = 1;
+  let winEnd = Math.min(total, WINDOW_LINES);
+  if (total > WINDOW_LINES && lo > 0) {
+    winStart = Math.max(1, lo - Math.floor(WINDOW_LINES / 4));
+    winEnd = Math.min(total, Math.max(hi + Math.floor(WINDOW_LINES / 4), winStart + WINDOW_LINES - 1));
+    if (winEnd - winStart + 1 < WINDOW_LINES) winStart = Math.max(1, winEnd - WINDOW_LINES + 1);
+  }
+
+  const code = el('div', 'local-code');
+  let target = null;
+  const renderRange = (from, to) => {
+    const frag = document.createDocumentFragment();
+    for (let n = from; n <= to; n++) {
+      const hit = lo > 0 && n >= lo && n <= hi;
+      const row = el('div', hit ? 'local-line hl' : 'local-line');
+      row.append(el('span', 'local-ln', String(n)), el('span', 'local-txt', lines[n - 1] || ' '));
+      if (hit && !target) target = row;
+      frag.append(row);
+    }
+    return frag;
+  };
+
+  let prevBtn = null;
+  let nextBtn = null;
+  const syncMoreBtns = () => {
+    if (prevBtn) {
+      if (winStart <= 1) {
+        prevBtn.remove();
+        prevBtn = null;
+      } else {
+        const nextFrom = Math.max(1, winStart - WINDOW_LINES);
+        prevBtn.textContent = `Show earlier lines (${nextFrom}-${winStart - 1})`;
+      }
+    }
+    if (nextBtn) {
+      if (winEnd >= total) {
+        nextBtn.remove();
+        nextBtn = null;
+      } else {
+        const nextTo = Math.min(total, winEnd + WINDOW_LINES);
+        nextBtn.textContent = `Show more lines (${winEnd + 1}-${nextTo} of ${total})`;
+      }
+    }
+  };
+
+  if (winStart > 1) {
+    prevBtn = el('button', 'btn local-btn');
+    prevBtn.type = 'button';
+    prevBtn.style.margin = '4px 12px 8px';
+    prevBtn.addEventListener('click', () => {
+      const prevH = sheet.body.scrollHeight;
+      const prevTop = sheet.body.scrollTop;
+      const from = Math.max(1, winStart - WINDOW_LINES);
+      const to = winStart - 1;
+      winStart = from;
+      prevBtn.after(renderRange(from, to));
+      syncMoreBtns();
+      const delta = sheet.body.scrollHeight - prevH;
+      if (delta > 0) sheet.body.scrollTop = prevTop + delta;
+    });
+    code.append(prevBtn);
+  }
+
+  if (total > 0) code.append(renderRange(winStart, winEnd));
+
+  if (winEnd < total) {
+    nextBtn = el('button', 'btn local-btn');
+    nextBtn.type = 'button';
+    nextBtn.style.margin = '8px 12px 4px';
+    nextBtn.addEventListener('click', () => {
+      const from = winEnd + 1;
+      const to = Math.min(total, winEnd + WINDOW_LINES);
+      winEnd = to;
+      nextBtn.before(renderRange(from, to));
+      syncMoreBtns();
+    });
+    code.append(nextBtn);
+  }
+  syncMoreBtns();
+
   const children = [head, code];
   if (info.truncated) children.push(el('p', 'local-note', 'Showing the first 512 KB. Use Download for the full file.'));
   sheet.body.replaceChildren(...children);

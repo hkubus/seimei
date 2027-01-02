@@ -85,13 +85,23 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+const MAX_CANVAS_PIXELS = 16_000_000;
+const MAX_CANVAS_DIM = 8192;
+
+// Clamp export scale so large tables never exceed mobile WebKit's 16.7 MP canvas limit.
+export function clampedCanvasScale(totalW, totalH, target = 2) {
+  const w = Math.max(1, totalW);
+  const h = Math.max(1, totalH);
+  return Math.min(target, Math.sqrt(MAX_CANVAS_PIXELS / (w * h)), MAX_CANVAS_DIM / Math.max(w, h));
+}
+
 function canvasBase(totalW, totalH, theme, title, pad, titleH, radius = 14, frame = true) {
-  const scale = 2;
+  const scale = clampedCanvasScale(totalW, totalH, 2);
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(totalW * scale);
-  canvas.height = Math.round(totalH * scale);
+  canvas.width = Math.max(1, Math.floor(totalW * scale));
+  canvas.height = Math.max(1, Math.floor(totalH * scale));
   const ctx = canvas.getContext('2d');
-  ctx.scale(scale, scale);
+  ctx.scale(canvas.width / totalW, canvas.height / totalH);
 
   ctx.fillStyle = frame ? theme.bg : theme.container;
   ctx.fillRect(0, 0, totalW, totalH);

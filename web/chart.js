@@ -363,30 +363,62 @@ const lastOf = (data) => {
 };
 
 const specs = new WeakMap();
-const sizes = new ResizeObserver((entries) => {
-  for (const e of entries) {
-    const box = e.target;
-    if (!box.isConnected) {
+const pendingResize = new Map();
+let resizeFrame = 0;
+
+function flushResizes() {
+  resizeFrame = 0;
+  const batch = [...pendingResize.entries()];
+  pendingResize.clear();
+  for (const [box, w] of batch) {
+    const entry = specs.get(box);
+    if (!entry || !box.isConnected) {
       sizes.unobserve(box);
       continue;
     }
-    const w = Math.floor(e.contentRect.width);
-    if (w > 0 && w !== specs.get(box).w) {
-      specs.get(box).w = w;
+    if (w > 0 && w !== entry.w) {
+      entry.w = w;
       // One chart that fails to draw must not stop the others in this batch.
       try {
-        draw(box, specs.get(box).spec, w);
+        draw(box, entry.spec, w);
       } catch (err) {
         console.error('chart', err);
       }
     }
   }
-});
+}
+
+const sizes = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
+  for (const e of entries) {
+    const box = e.target;
+    if (!box.isConnected) {
+      sizes.unobserve(box);
+      pendingResize.delete(box);
+      continue;
+    }
+    const entry = specs.get(box);
+    if (!entry) continue;
+    const w = Math.floor(e.contentRect.width);
+    if (w <= 0 || w === entry.w || (entry.w > 0 && Math.abs(w - entry.w) < 2)) continue;
+    pendingResize.set(box, w);
+  }
+  if (pendingResize.size && !resizeFrame) {
+    resizeFrame = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(flushResizes)
+      : setTimeout(flushResizes, 16);
+  }
+}) : { observe() {}, unobserve() {} };
 
 export function unobserveCharts(root) {
   if (!root) return;
-  if (root.matches?.('.chart.drawn')) sizes.unobserve(root);
-  for (const box of root.querySelectorAll('.chart.drawn')) sizes.unobserve(box);
+  if (root.matches?.('.chart.drawn')) {
+    sizes.unobserve(root);
+    pendingResize.delete(root);
+  }
+  for (const box of root.querySelectorAll('.chart.drawn')) {
+    sizes.unobserve(box);
+    pendingResize.delete(box);
+  }
 }
 
 // Draws each chart block md() left in [root], at its width, again when the width changes.
@@ -435,6 +467,7 @@ function chartLabel(s) {
 
 // The parts every plot has: the title, its legend, the plot with its readout, and the values as a table for screen readers.
 function frame(box, s, legend, height, width, table) {
+  const existingSr = box.querySelector(':scope > table.sr');
   box.replaceChildren();
   box.append(chartHeader(box, s.title));
   if (legend.length) {
@@ -451,13 +484,16 @@ function frame(box, s, legend, height, width, table) {
   const tip = el('div', 'chart-tip');
   tip.hidden = true;
   plot.append(svg, tip);
-  const t = el('table', 'sr');
-  const tr = (cells, tag) => {
-    const row = el('tr');
-    cells.forEach((c, j) => row.append(el(j === 0 && tag === 'td' ? 'th' : tag, null, c)));
-    return row;
-  };
-  t.append(tr(table.head, 'th'), ...table.rows.map((r) => tr(r, 'td')));
+  let t = existingSr;
+  if (!t) {
+    t = el('table', 'sr');
+    const tr = (cells, tag) => {
+      const row = el('tr');
+      cells.forEach((c, j) => row.append(el(j === 0 && tag === 'td' ? 'th' : tag, null, c)));
+      return row;
+    };
+    t.append(tr(table.head, 'th'), ...table.rows.map((r) => tr(r, 'td')));
+  }
   box.append(plot, t);
   return { svg, tip };
 }
@@ -590,6 +626,8 @@ function columns(box, s, width) {
   }
 
   const marks = labels.map(() => []);
+  const barsG = bar ? svgEl('g') : null;
+  if (barsG) svg.append(barsG);
   const k = stacked ? 1 : s.series.length;
   const groupW = Math.min(band * 0.72, 24 * k + 2 * (k - 1));
   const barW = Math.max(1, Math.min(24, (groupW - 2 * (k - 1)) / k));
@@ -597,7 +635,7 @@ function columns(box, s, width) {
     spans.forEach((stack, i) => {
       for (const sg of segments(stack, y)) {
         const p = svgEl('path', { d: barPath(x(i) - barW / 2, barW, sg.base, sg.end, sg.outer ? 4 : 0), class: `bar ${color(sg.si)}` });
-        svg.append(p);
+        barsG.append(p);
         marks[i].push(p);
       }
     });
@@ -606,7 +644,7 @@ function columns(box, s, width) {
       if (v === null || v === 0) return;
       const bx = x(i) - groupW / 2 + si * (barW + 2) + (groupW - k * barW - 2 * (k - 1)) / 2;
       const p = svgEl('path', { d: barPath(bx, barW, y(0), y(v)), class: `bar ${color(si)}` });
-      svg.append(p);
+      barsG.append(p);
       marks[i].push(p);
     }));
   } else {
@@ -623,10 +661,19 @@ function columns(box, s, width) {
   // The readout: a crosshair and a dot per series on a line, the other bars dimmed on a bar chart.
   const hot = svgEl('g');
   svg.append(hot);
+  let prevAt = null;
   const show = (at) => {
-    hot.replaceChildren();
-    if (bar) marks.forEach((ms, i) => ms.forEach((m) => m.setAttribute('opacity', at === null || at === i ? 1 : 0.45)));
-    else {
+    if (bar) {
+      if (prevAt !== null) {
+        for (const m of marks[prevAt]) barsG.append(m);
+      }
+      prevAt = at;
+      barsG.setAttribute('opacity', at === null ? 1 : 0.45);
+      if (at !== null) {
+        for (const m of marks[at]) hot.append(m);
+      }
+    } else {
+      hot.replaceChildren();
       if (at !== null) hot.append(svgEl('line', { x1: x(at), x2: x(at), y1: TOP, y2: TOP + PLOT_H, class: 'crosshair' }));
       s.series.forEach((se, si) => {
         const i = at ?? lastOf(se.data);
@@ -684,6 +731,8 @@ function rows(box, s, width) {
     svg.append(svgEl('line', { x1: v(r.value), x2: v(r.value), y1: refTop - 2, y2: height, class: 'ref' }));
     svg.append(svgEl('text', { x: v(r.value), y: REF_H / 2 - 2, class: 'tick ref', 'text-anchor': 'middle' }, r.label));
   }
+  const rowsG = svgEl('g');
+  svg.append(rowsG);
   const groups = labels.map((_, i) => {
     const g = svgEl('g');
     if (stacked) {
@@ -701,16 +750,22 @@ function rows(box, s, width) {
         g.append(endText(val, top + thick / 2, v(val)));
       });
     }
-    svg.append(g);
+    rowsG.append(g);
     return g;
   });
 
+  const hot = svgEl('g');
+  svg.append(hot);
+  let prevAt = null;
   const show = (at) => {
-    groups.forEach((g, i) => g.setAttribute('opacity', at === null || at === i ? 1 : 0.45));
+    if (prevAt !== null) rowsG.append(groups[prevAt]);
+    prevAt = at;
+    rowsG.setAttribute('opacity', at === null ? 1 : 0.45);
     if (at === null) {
       tip.hidden = true;
       return;
     }
+    hot.append(groups[at]);
     seriesTip(tip, s, at);
     place(tip, rowTop(at) + rowH < height / 2 || n < 4 ? { left, top: rowTop(at) + rowH } : { left, top: 'auto', bottom: height - rowTop(at) + 4 });
   };
@@ -804,20 +859,27 @@ function scatter(box, s, width) {
     svg.append(svgEl('text', { x: x(t), y: ticksY, class: 'tick x', 'text-anchor': 'middle' }, xText[i]));
   });
   if (s.xName) svg.append(svgEl('text', { x: left + plotW, y: ticksY + NAME_H, class: 'tick name', 'text-anchor': 'end' }, s.xName));
-  const dots = pts.map((p) => {
-    const c = svgEl('circle', { cx: x(p.x), cy: y(p.y), r: 4, class: `dot ${color(p.si)}` });
-    svg.append(c);
+  const ptsG = svgEl('g');
+  svg.append(ptsG);
+  const pxCoords = new Float64Array(n);
+  const pyCoords = new Float64Array(n);
+  const dots = pts.map((p, i) => {
+    const cx = x(p.x), cy = y(p.y);
+    pxCoords[i] = cx;
+    pyCoords[i] = cy;
+    const c = svgEl('circle', { cx, cy, r: 4, class: `dot ${color(p.si)}` });
+    ptsG.append(c);
     return c;
   });
 
   // Names beside their points, each on the first side where it hits nothing drawn so far.
   const texts = [];
   if (n <= LABEL_MAX) {
-    const taken = pts.map((p) => ({ x0: x(p.x) - 5, y0: y(p.y) - 5, x1: x(p.x) + 5, y1: y(p.y) + 5 }));
+    const taken = pts.map((_, i) => ({ x0: pxCoords[i] - 5, y0: pyCoords[i] - 5, x1: pxCoords[i] + 5, y1: pyCoords[i] + 5 }));
     const hits = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
     pts.forEach((p, i) => {
       if (!p.label) return;
-      const [cx, cy] = [x(p.x), y(p.y)];
+      const cx = pxCoords[i], cy = pyCoords[i];
       const label = cutTo(p.label, 18);
       const w = label.length * CHAR_W;
       const sides = [
@@ -832,7 +894,7 @@ function scatter(box, s, width) {
         if (!inside || taken.some((t) => hits(t, b))) continue;
         taken.push(b);
         const t = svgEl('text', { x: side.x, y: side.y, class: 'end', 'text-anchor': side.anchor }, label);
-        svg.append(t);
+        ptsG.append(t);
         texts[i] = t;
         break;
       }
@@ -841,31 +903,55 @@ function scatter(box, s, width) {
 
   const hot = svgEl('g');
   svg.append(hot);
+  let prevAt = null;
+  let hotRing = null;
   const show = (at) => {
-    hot.replaceChildren();
-    dots.forEach((d, i) => d.setAttribute('opacity', at === null || at === i ? 1 : 0.45));
-    texts.forEach((t, i) => t?.setAttribute('opacity', at === null || at === i ? 1 : 0.45));
+    if (prevAt !== null) {
+      ptsG.append(dots[prevAt]);
+      if (texts[prevAt]) ptsG.append(texts[prevAt]);
+    }
+    if (hotRing) {
+      hotRing.remove();
+      hotRing = null;
+    }
+    prevAt = at;
+    ptsG.setAttribute('opacity', at === null ? 1 : 0.45);
     if (at === null) {
       tip.hidden = true;
       return;
     }
     const p = pts[at];
-    hot.append(svgEl('circle', { cx: x(p.x), cy: y(p.y), r: 5.5, class: `dot ${color(p.si)}` }));
+    const cx = pxCoords[at], cy = pyCoords[at];
+    hot.append(dots[at]);
+    if (texts[at]) hot.append(texts[at]);
+    hotRing = svgEl('circle', { cx, cy, r: 5.5, class: `dot ${color(p.si)}` });
+    hot.append(hotRing);
     const head = [p.label, multi ? names[p.si] : null].filter(Boolean).join(' · ');
     tip.replaceChildren();
     if (head) tip.append(el('div', 'chart-tip-x', head));
     // The y row lines up under the x row, past its key.
     tip.append(tipRow(fx(p.x), xName, multi ? color(p.si) : null), tipRow(fy(p.y), yName, null, multi ? 'total' : null));
-    const [cx, cy] = [x(p.x), y(p.y)];
     const side = cx < width / 2 ? { left: cx + 12 } : { right: width - cx + 12 };
     place(tip, cy < top + SCATTER_H / 2 ? { ...side, top: cy + 8 } : { ...side, top: 'auto', bottom: height - cy + 8 });
   };
+  // pts is sorted by x, so binary-search the [px - REACH, px + REACH] x-window in O(log N).
   const pick = (px, py) => {
-    let best = null, bestD = REACH;
-    pts.forEach((p, i) => {
-      const d = Math.hypot(x(p.x) - px, y(p.y) - py);
-      if (d < bestD) [best, bestD] = [i, d];
-    });
+    const minX = px - REACH, maxX = px + REACH;
+    let lo = 0, hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pxCoords[mid] < minX) lo = mid + 1;
+      else hi = mid;
+    }
+    let best = null, bestD2 = REACH * REACH;
+    for (let i = lo; i < n && pxCoords[i] <= maxX; i++) {
+      const dx = pxCoords[i] - px, dy = pyCoords[i] - py;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        best = i;
+        bestD2 = d2;
+      }
+    }
     return best;
   };
   interact(svg, n, 'ArrowLeft', 'ArrowRight', pick, show);
@@ -931,6 +1017,8 @@ function range(box, s, width) {
     svg.append(svgEl('line', { x1: v(t), x2: v(t), y1: 0, y2: plotH, class: 'grid' }));
     svg.append(svgEl('text', { x: v(t), y: height - 6, 'text-anchor': 'middle' }, f(t, true)));
   }
+  const rowsG = svgEl('g');
+  svg.append(rowsG);
   const groups = rs.map((r, i) => {
     const g = svgEl('g');
     const cy = mid(i);
@@ -941,16 +1029,22 @@ function range(box, s, width) {
     g.append(svgEl('text', { x: x0 - 6, y: cy, class: 'end', 'text-anchor': 'end' }, f(r.low)));
     if (r.high !== r.low) g.append(svgEl('text', { x: x1 + 6, y: cy, class: 'end' }, f(r.high)));
     if (isNum(r.mark)) g.append(svgEl('circle', { cx: v(r.mark), cy, r: 4, class: 'dot ink' }));
-    svg.append(g);
+    rowsG.append(g);
     return g;
   });
 
+  const hot = svgEl('g');
+  svg.append(hot);
+  let prevAt = null;
   const show = (at) => {
-    groups.forEach((g, i) => g.setAttribute('opacity', at === null || at === i ? 1 : 0.45));
+    if (prevAt !== null) rowsG.append(groups[prevAt]);
+    prevAt = at;
+    rowsG.setAttribute('opacity', at === null ? 1 : 0.45);
     if (at === null) {
       tip.hidden = true;
       return;
     }
+    hot.append(groups[at]);
     const r = rs[at];
     tip.replaceChildren(el('div', 'chart-tip-x', r.label), tipRow(`${f(r.low)} – ${f(r.high)}`));
     if (isNum(r.mark)) tip.append(tipRow(f(r.mark), markName));
@@ -1158,22 +1252,30 @@ function timeline(box, s, width) {
       svg.append(svgEl('text', { x: 0, y: laneTop[li] + LANE_H / 2, class: 'tick lane' }, name || 'Other'));
     });
   }
+  const eventsG = svgEl('g');
+  svg.append(eventsG);
   const groups = placed.map((e) => {
     const g = svgEl('g');
     const cy = rowY(e);
     if (e.span) g.append(svgEl('rect', { x: e.x0, y: cy - EVENT_H / 2, width: e.x1 - e.x0, height: EVENT_H, rx: EVENT_H / 2, class: 'fill s1' }));
     else g.append(svgEl('circle', { cx: (e.x0 + e.x1) / 2, cy, r: 4, class: 'dot s1' }));
     g.append(svgEl('text', { x: e.lx, y: e.side === 'under' ? cy + TRACK : cy, class: 'end', 'text-anchor': e.side === 'left' ? 'end' : 'start' }, e.text));
-    svg.append(g);
+    eventsG.append(g);
     return g;
   });
 
+  const hot = svgEl('g');
+  svg.append(hot);
+  let prevAt = null;
   const show = (at) => {
-    groups.forEach((g, i) => g.setAttribute('opacity', at === null || at === i ? 1 : 0.45));
+    if (prevAt !== null) eventsG.append(groups[prevAt]);
+    prevAt = at;
+    eventsG.setAttribute('opacity', at === null ? 1 : 0.45);
     if (at === null) {
       tip.hidden = true;
       return;
     }
+    hot.append(groups[at]);
     const e = placed[at];
     tip.replaceChildren(el('div', 'chart-tip-x', when(e)), tipRow(e.label, named && e.lane ? e.lane : null));
     const cy = rowY(e);
@@ -1243,8 +1345,11 @@ function calendar(box, s, width) {
     });
   }
 
+  let prevCell = null;
   const show = (i) => {
-    cells.forEach((c, k) => c.classList.toggle('on', k === i));
+    if (prevCell !== null) cells[prevCell]?.classList.remove('on');
+    prevCell = i;
+    if (i !== null) cells[i]?.classList.add('on');
     if (i === null) {
       tip.hidden = true;
       return;
@@ -1321,7 +1426,9 @@ function treemap(box, s, width) {
   const tiles = squarify(items.map((it) => it.value), width, TREE_H);
   const { svg, tip } = frame(box, s, [], TREE_H, width, { head: ['', 'value'], rows: items.map((it) => [it.label, f(it.value)]) });
   const rects = [];
+  const tileByIdx = [];
   for (const t of tiles) {
+    tileByIdx[t.i] = t;
     const it = items[t.i];
     // A 2px gap between boxes.
     const r = svgEl('rect', { x: t.x + 1, y: t.y + 1, width: Math.max(0, t.w - 2), height: Math.max(0, t.h - 2), rx: Math.min(4, t.w / 4, t.h / 4), class: 'part', 'fill-opacity': 0.15 + 0.45 * (it.value / max) });
@@ -1333,14 +1440,17 @@ function treemap(box, s, width) {
     if (t.h >= 44) svg.append(svgEl('text', { x: t.x + TILE_PAD, y: t.y + TILE_PAD + 24, class: 'part-value' }, cutTo(f(it.value), cut)));
   }
 
+  let prevTile = null;
   const show = (at) => {
-    rects.forEach((r, i) => r.classList.toggle('on', i === at));
+    if (prevTile !== null) rects[prevTile]?.classList.remove('on');
+    prevTile = at;
+    if (at !== null) rects[at]?.classList.add('on');
     if (at === null) {
       tip.hidden = true;
       return;
     }
     const it = items[at];
-    const t = tiles.find((tl) => tl.i === at);
+    const t = tileByIdx[at];
     tip.replaceChildren(el('div', 'chart-tip-x', it.label), tipRow(f(it.value), fmt((100 * it.value) / total, '%')));
     const left = Math.max(0, Math.min(t.x, width - 160));
     place(tip, t.y + t.h + 4 < TREE_H - 40 ? { left, top: t.y + t.h + 4 } : { left, top: 'auto', bottom: TREE_H - t.y + 4 });

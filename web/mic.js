@@ -16,30 +16,47 @@ const PRE_FRAMES_MAX = 250;
 let asrEnabled = false, canStream = false, asrMode = 'transcribe', dictated = '';
 const instances = new Set();
 
-// A phrase, resampled to 16 kHz mono, as s16 PCM in a WAV header.
-async function toWav(samples, rate) {
-  const buf = new AudioBuffer({ length: samples.length, numberOfChannels: 1, sampleRate: rate });
-  buf.copyToChannel(samples, 0);
-  const n = Math.ceil(buf.duration * 16000);
-  const off = new OfflineAudioContext(1, n, 16000);
-  const src = off.createBufferSource();
-  src.buffer = buf;
-  src.connect(off.destination);
-  src.start();
-  const pcm = (await off.startRendering()).getChannelData(0);
-  const v = new DataView(new ArrayBuffer(44 + n * 2));
-  const str = (at, t) => [...t].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+const WAV_RATE = 16000;
+const VOICE_NOTE_RMS = 0.005;
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+// Frame one or more 16 kHz mono Int16 chunks into a PCM16 WAV ArrayBuffer.
+export function encodeWav16(chunks, sampleRate = WAV_RATE) {
+  const list = Array.isArray(chunks) ? chunks : [chunks];
+  let n = 0;
+  for (const c of list) n += c.length;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (at, t) => { for (let i = 0; i < t.length; i++) v.setUint8(at + i, t.charCodeAt(i)); };
   str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE');
   str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
   str(36, 'data'); v.setUint32(40, n * 2, true);
-  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 32767, true);
-  return v.buffer;
+  if (LITTLE_ENDIAN) {
+    const out = new Int16Array(buf, 44, n);
+    let off = 0;
+    for (const c of list) {
+      out.set(c, off);
+      off += c.length;
+    }
+  } else {
+    let off = 44;
+    for (const c of list) {
+      for (let i = 0; i < c.length; i++, off += 2) v.setInt16(off, c[i], true);
+    }
+  }
+  return buf;
+}
+
+// A phrase, resampled to 16 kHz mono via Down, as s16 PCM in a WAV header.
+function toWav(samples, rate) {
+  const down = rate === WAV_RATE ? samples : new Down(rate).push(samples);
+  return encodeWav16([toPcm16(down)], WAV_RATE);
 }
 
 // Binds dictation to one composer's controls.
 export function createMic({ input, field, attach, mic, drop, level, time, live, chat = 'seimei', screen = 'chat', onVoiceNote = null }) {
-  let rec = null, busy = false, starting = false, destroyed = false, fadeTimer = 0;
+  let rec = null, busy = false, starting = false, destroyed = false, fadeTimer = 0, tickTimer = 0;
 
   level.replaceChildren();
   for (let i = 0; i < BARS; i++) level.append(document.createElement('i'));
@@ -228,7 +245,8 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
         stream, ctx, an, anBuf: new Float32Array(an.fftSize), proc, t0: performance.now(), heard: performance.now(), levels: Array(BARS).fill(0), lastSec: -1,
         rate: ctx.sampleRate, per: Math.round(ctx.sampleRate / 50), carry: new Float32Array(0),
         down: new Down(ctx.sampleRate), pcmCarry: new Float32Array(0),
-        voiceNote: asrMode === 'voice_note', chunks: [],
+        voiceNote: asrMode === 'voice_note', chunks: [], samples: 0,
+        abort: new AbortController(),
         ws: null, wsReady: false, wsBuf: [], rawFrames: [], partial: '', ending: false, streamFinished: false, endTimer: 0,
         recording: true, slots: new Map(), next: 0, failed: [], cut: null,
         at: input.selectionEnd ?? input.value.length,
@@ -236,7 +254,7 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
       };
       s.fresh = s.at;
       if (s.voiceNote) {
-        // Voice-note mode records raw audio locally and uploads a WAV attachment on stop.
+        // Voice-note mode streams 16 kHz Int16 chunks locally and frames a WAV attachment on stop.
       } else if (canStream) {
         openStream(s);
       } else {
@@ -247,6 +265,8 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
       s.cap = setTimeout(() => finish(true), MAX_MS);
       show('rec');
       paint(s);
+      clearTimeout(tickTimer);
+      tickTimer = 0;
       tick();
     } catch {
       stream.getTracks().forEach((t) => t.stop());
@@ -259,7 +279,17 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
   function frames(s, x) {
     if (rec !== s) return;
     if (s.voiceNote) {
-      s.chunks.push(new Float32Array(x));
+      const down = s.down.push(x);
+      if (down.length) {
+        const pcm16 = toPcm16(down);
+        s.chunks.push(pcm16);
+        s.samples += pcm16.length;
+      }
+      let sum = 0;
+      for (let i = 0; i < x.length; i++) sum += x[i] * x[i];
+      const now = performance.now();
+      if (Math.sqrt(sum / Math.max(1, x.length)) > VOICE_NOTE_RMS) s.heard = now;
+      else if (now - s.heard > IDLE_MS) finish(true);
       return;
     }
     if (s.ws) {
@@ -303,9 +333,10 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
   }
 
   function tick() {
+    tickTimer = 0;
     if (!rec || destroyed) return;
     if (document.hidden) {
-      setTimeout(tick, 500);
+      tickTimer = setTimeout(tick, 500);
       return;
     }
     const buf = rec.anBuf;
@@ -323,7 +354,7 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
       rec.lastSec = sec;
       time.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
     }
-    setTimeout(tick, 80);
+    tickTimer = setTimeout(tick, 80);
   }
 
   async function finish(keep) {
@@ -331,6 +362,8 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
     if (!s) return;
     rec = null;
     clearTimeout(s.cap);
+    clearTimeout(tickTimer);
+    tickTimer = 0;
     s.proc.onaudioprocess = null;
     s.proc.disconnect();
     s.stream.getTracks().forEach((t) => t.stop());
@@ -338,6 +371,7 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
     s.recording = false;
     if (!keep) {
       s.dropped = true;
+      s.abort?.abort();
       clearTimeout(s.endTimer);
       if (s.ws) {
         if (s.ws.readyState === WebSocket.OPEN) s.ws.send(JSON.stringify({ type: 'drop' }));
@@ -345,6 +379,7 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
         s.ws = null;
       }
       s.chunks = [];
+      s.samples = 0;
       s.slots.clear();
       s.failed = [];
       s.partial = '';
@@ -353,19 +388,15 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
     }
     if (s.voiceNote) {
       const chunks = s.chunks;
+      const total = s.samples;
       s.chunks = [];
-      const total = chunks.reduce((n, c) => n + c.length, 0);
-      if (total < Math.round(s.rate * 0.2)) return show('idle');
+      s.samples = 0;
+      if (total < Math.round(WAV_RATE * 0.2)) return show('idle');
       busy = true;
       show('busy');
       try {
-        const pcm = new Float32Array(total);
-        let off = 0;
-        for (const c of chunks) {
-          pcm.set(c, off);
-          off += c.length;
-        }
-        const wav = await toWav(pcm, s.rate);
+        const wav = encodeWav16(chunks, WAV_RATE);
+        chunks.length = 0;
         const file = new File([wav], 'voice-note.wav', { type: 'audio/wav' });
         if (onVoiceNote) onVoiceNote(file);
         else window.dispatchEvent(new CustomEvent('seimei:voice-note', { detail: file }));
@@ -475,19 +506,24 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
   }
 
   async function ask(wav, s) {
+    const signal = s.abort?.signal;
+    if (signal?.aborted) throw new Error('aborted');
     const draft = input.value.slice(0, s.at).slice(-2000);
     const chatId = typeof chat === 'function' ? chat() : chat;
     const hint = { client: 'web', chat: chatId, screen, draft };
     const h = JSON.stringify(hint).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
     const go = async () => {
-      const r = await fetch('api/asr', { method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Seimei-Asr': h }, body: wav });
+      const r = await fetch('api/asr', { method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Seimei-Asr': h }, body: wav, signal });
       if (r.status === 401) toLogin();
       if (!r.ok) throw new Error(`${r.status}`);
       return ((await r.json()).text || '').trim();
     };
     const first = go();
-    const late = new Promise((ok) => { setTimeout(ok, SLOW_MS, null); });
+    let slowTimer = 0;
+    const late = new Promise((ok) => { slowTimer = setTimeout(ok, SLOW_MS, null); });
     const r = await Promise.race([first.then((text) => ({ text }), () => ({ failed: true })), late]);
+    clearTimeout(slowTimer);
+    if (signal?.aborted) throw new Error('aborted');
     if (r?.text !== undefined) return r.text;
     return r ? go() : Promise.any([first, go()]);
   }
@@ -514,12 +550,17 @@ export function createMic({ input, field, attach, mic, drop, level, time, live, 
 
   mic.addEventListener('click', () => (rec ? finish(true) : start()));
   drop.addEventListener('click', () => finish(false));
+  const onUnload = () => { if (rec) finish(false); };
+  if (typeof window !== 'undefined') window.addEventListener('pagehide', onUnload);
 
   const api = {
     syncAvailable,
     destroy() {
       destroyed = true;
       clearTimeout(fadeTimer);
+      clearTimeout(tickTimer);
+      tickTimer = 0;
+      if (typeof window !== 'undefined') window.removeEventListener('pagehide', onUnload);
       instances.delete(api);
       if (rec) finish(false);
     },
@@ -538,7 +579,7 @@ export function sentDictated(text) {
 }
 
 // Main chat composer binding.
-const mainInput = $('input');
+const mainInput = typeof document !== 'undefined' ? $('input') : null;
 if (mainInput) {
   createMic({
     input: mainInput,
@@ -555,7 +596,7 @@ if (mainInput) {
 }
 
 // The mic shows when the server has a key and the browser can record (https or localhost).
-if (window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.AudioContext) {
+if (typeof window !== 'undefined' && window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.AudioContext) {
   fetch('api/asr').then((r) => (r.ok ? r.json() : {})).then((j) => {
     asrEnabled = !!j.enabled;
     canStream = !!j.streaming;
