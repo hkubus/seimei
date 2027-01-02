@@ -165,7 +165,7 @@ public struct Api {
         var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         #if !canImport(FoundationNetworking)
-        let reader = SSEChunkReader()
+        let reader = SSEChunkReader(session: session)
         let chunks = try await reader.open(request)
         await onOpen()
         var framer = SSEFramer()

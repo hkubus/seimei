@@ -3060,8 +3060,10 @@ final class Model {
     // MARK: - Live Activity, Deep Links & Background Refresh
 
     private var hasActiveWork: Bool {
-        let mainBusy = activeThreadId == nil ? dispatcherBusy : mainCache.dispatcherBusy
-        if mainBusy || dispatcherBusy { return true }
+        let mainBusy = activeThreadId == nil
+            ? (dispatcherBusy || waitingApprovals > 0)
+            : (mainCache.dispatcherBusy || mainCache.waitingApprovals > 0)
+        if mainBusy || dispatcherBusy || waitingApprovals > 0 { return true }
         if workers.contains(where: { !$0.archived && $0.isActive }) { return true }
         if sessions.contains(where: { !$0.archived && ($0.uiState == "work" || $0.uiState == "ask") }) { return true }
         if threads.contains(where: { !$0.archived && $0.busy }) { return true }

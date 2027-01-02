@@ -170,6 +170,7 @@ private final class InlineTextBox: NSObject {
     }
 }
 
+@MainActor
 private enum InlineTextCache {
     static let cache: NSCache<NSString, InlineTextBox> = {
         let c = NSCache<NSString, InlineTextBox>()
@@ -209,6 +210,7 @@ private enum InlineTextCache {
     }
 }
 
+@MainActor
 private func markdownInlineText(_ raw: String, tokens t: Tokens) -> Text {
     InlineTextCache.text(for: raw, tokens: t)
 }

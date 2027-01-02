@@ -1,6 +1,10 @@
 import Foundation
 import XCTest
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 @testable import SeimeiKit
 
 final class SSETests: XCTestCase {
@@ -62,4 +66,134 @@ final class SSETests: XCTestCase {
         XCTAssertEqual(tail.append(Array("data: {\"id\":3}".utf8)), [])
         XCTAssertEqual(tail.finish(), [.data(Data("{\"id\":3}".utf8))])
     }
+
+    // MARK: - SSEChunkReader
+
+    private func makeMockSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private func streamRequest(_ path: String = "stream") -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://example.invalid/\(path)")!)
+        request.timeoutInterval = 5
+        return request
+    }
+
+    func testSSEChunkReaderStreamsThroughInjectedSession() async throws {
+        MockURLProtocol.setHandler { proto in
+            let response = HTTPURLResponse(
+                url: proto.request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didLoad: Data("data: {\"id\":1}\n\n".utf8))
+            proto.client?.urlProtocol(proto, didLoad: Data("data: {\"id\":2}\n\n".utf8))
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+        let reader = SSEChunkReader(session: makeMockSession())
+        let chunks = try await reader.open(streamRequest())
+        var received = Data()
+        for try await chunk in chunks {
+            received.append(chunk)
+        }
+        XCTAssertEqual(
+            String(decoding: received, as: UTF8.self),
+            "data: {\"id\":1}\n\ndata: {\"id\":2}\n\n"
+        )
+    }
+
+    func testSSEChunkReaderFastFailSurfacesURLError() async {
+        MockURLProtocol.setHandler { proto in
+            proto.client?.urlProtocol(proto, didFailWithError: URLError(.cannotConnectToHost))
+        }
+        let reader = SSEChunkReader(session: makeMockSession())
+        do {
+            _ = try await reader.open(streamRequest("fast-fail"))
+            XCTFail("Expected open to throw")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cannotConnectToHost)
+        } catch {
+            XCTFail("Expected URLError, got \(error)")
+        }
+    }
+
+    func testSSEChunkReaderEarlyCancellationThrowsCancellationError() async {
+        MockURLProtocol.setHandler { _ in
+            // Never respond: open stays suspended until cancellation.
+        }
+        let reader = SSEChunkReader(session: makeMockSession())
+        let immediate = Task {
+            try await reader.open(streamRequest("immediate-cancel"))
+        }
+        immediate.cancel()
+        do {
+            _ = try await immediate.value
+            XCTFail("Expected immediate cancellation to throw")
+        } catch is CancellationError {
+            // Expected.
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        let waiting = Task {
+            try await reader.open(streamRequest("waiting-cancel"))
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        waiting.cancel()
+        do {
+            _ = try await waiting.value
+            XCTFail("Expected waiting cancellation to throw")
+        } catch is CancellationError {
+            // Expected.
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
+    func testSSEChunkReaderNonHTTPResponseFailsWithNoAnswer() async {
+        MockURLProtocol.setHandler { proto in
+            let response = URLResponse(
+                url: proto.request.url!, mimeType: nil, expectedContentLength: 0, textEncodingName: nil
+            )
+            proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+        let reader = SSEChunkReader(session: makeMockSession())
+        do {
+            _ = try await reader.open(streamRequest("non-http"))
+            XCTFail("Expected open to throw")
+        } catch let error as ApiError {
+            XCTAssertEqual(error, ApiError.network("No answer"))
+        } catch {
+            XCTFail("Expected ApiError.network, got \(error)")
+        }
+    }
+}
+
+private final class MockURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var handler: ((URLProtocol) -> Void)?
+
+    static func setHandler(_ handler: @escaping (URLProtocol) -> Void) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    private static func currentHandler() -> ((URLProtocol) -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.currentHandler()?(self)
+    }
+
+    override func stopLoading() {}
 }

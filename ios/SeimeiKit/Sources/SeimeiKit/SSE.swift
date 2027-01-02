@@ -95,12 +95,20 @@ public struct SSEFramer: Sendable {
 /// Bridges `URLSession` data callbacks into an async stream of byte chunks.
 final class SSEChunkReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let session: URLSession
     private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var responseWaiter: CheckedContinuation<HTTPURLResponse, Error>?
     private var response: HTTPURLResponse?
-    private var session: URLSession?
+    private var failure: Error?
     private var task: URLSessionDataTask?
-    private var finished = false
+    private var ownedSession: URLSession?
+    private var completed = false
+    private var keepAlive: SSEChunkReader?
+
+    init(session: URLSession) {
+        self.session = session
+        super.init()
+    }
 
     private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -115,32 +123,56 @@ final class SSEChunkReader: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             lock.unlock()
             continuation.onTermination = { [weak self] _ in self?.cancel() }
         }
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = request.timeoutInterval > 0 ? request.timeoutInterval : 45
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        let task = session.dataTask(with: request)
+        #if canImport(FoundationNetworking)
+        // FoundationNetworking ignores URLSessionTask.delegate, so wire the delegate to a
+        // session that keeps the injected session's configuration and protocol classes.
+        let transport = URLSession(configuration: session.configuration, delegate: self, delegateQueue: nil)
+        let task = transport.dataTask(with: request)
         withLock {
-            self.session = session
+            self.ownedSession = transport
             self.task = task
+            self.keepAlive = self
         }
-        task.resume()
+        #else
+        let task = session.dataTask(with: request)
+        task.delegate = self
+        withLock {
+            self.task = task
+            self.keepAlive = self
+        }
+        #endif
         let http: HTTPURLResponse
         do {
             http = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { waiter in
                     lock.lock()
+                    if Task.isCancelled {
+                        let error = failure ?? CancellationError()
+                        if failure == nil { failure = error }
+                        completed = true
+                        lock.unlock()
+                        waiter.resume(throwing: error)
+                        return
+                    }
                     if let response {
                         lock.unlock()
                         waiter.resume(returning: response)
-                    } else if finished {
-                        lock.unlock()
-                        waiter.resume(throwing: ApiError.network("No answer"))
-                    } else {
-                        responseWaiter = waiter
-                        lock.unlock()
+                        return
                     }
+                    if let failure {
+                        lock.unlock()
+                        waiter.resume(throwing: failure)
+                        return
+                    }
+                    if completed {
+                        let error = failure ?? ApiError.network("No answer")
+                        lock.unlock()
+                        waiter.resume(throwing: error)
+                        return
+                    }
+                    responseWaiter = waiter
+                    task.resume()
+                    lock.unlock()
                 }
             } onCancel: {
                 self.cancel()
@@ -159,19 +191,23 @@ final class SSEChunkReader: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private func cancel() {
         lock.lock()
         let task = self.task
-        let session = self.session
+        let owned = ownedSession
+        self.task = nil
+        self.ownedSession = nil
+        let hasLiveWaiters = responseWaiter != nil || continuation != nil
+        completed = true
+        if failure == nil, hasLiveWaiters { failure = CancellationError() }
+        let error = failure
         let waiter = responseWaiter
         let cont = continuation
         responseWaiter = nil
         continuation = nil
-        finished = true
-        self.task = nil
-        self.session = nil
+        keepAlive = nil
         lock.unlock()
         task?.cancel()
-        waiter?.resume(throwing: CancellationError())
-        cont?.finish()
-        session?.invalidateAndCancel()
+        owned?.invalidateAndCancel()
+        waiter?.resume(throwing: error ?? CancellationError())
+        cont?.finish(throwing: error)
     }
 
     func urlSession(
@@ -181,7 +217,24 @@ final class SSEChunkReader: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         guard let http = response as? HTTPURLResponse else {
+            let error = ApiError.network("No answer")
+            lock.lock()
+            if failure == nil { failure = error }
+            let resolved = failure ?? error
+            let waiter = responseWaiter
+            let cont = continuation
+            let owned = ownedSession
+            responseWaiter = nil
+            continuation = nil
+            ownedSession = nil
+            completed = true
+            keepAlive = nil
+            self.task = nil
+            lock.unlock()
             completionHandler(.cancel)
+            owned?.invalidateAndCancel()
+            waiter?.resume(throwing: resolved)
+            cont?.finish(throwing: resolved)
             return
         }
         lock.lock()
@@ -195,40 +248,44 @@ final class SSEChunkReader: NSObject, URLSessionDataDelegate, @unchecked Sendabl
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
-        let cont = finished ? nil : continuation
+        let cont = completed ? nil : continuation
         lock.unlock()
         cont?.yield(data)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        finished = true
+        completed = true
         let waiter = responseWaiter
         let cont = continuation
-        let storedResponse = response
-        let storedSession = self.session
+        let owned = ownedSession
         responseWaiter = nil
         continuation = nil
-        self.session = nil
+        ownedSession = nil
         self.task = nil
-        lock.unlock()
-        if let error {
-            let mapped: Error
+        keepAlive = nil
+        let storedResponse = response
+        var finalError = failure
+        if let error, finalError == nil {
             if let urlError = error as? URLError, urlError.code == .cancelled {
-                mapped = CancellationError()
+                finalError = CancellationError()
             } else {
-                mapped = ApiError.network(error.localizedDescription)
+                finalError = error
             }
-            waiter?.resume(throwing: mapped)
-            cont?.finish(throwing: mapped)
+            failure = finalError
+        }
+        if finalError == nil, storedResponse == nil {
+            finalError = ApiError.network("No answer")
+            failure = finalError
+        }
+        lock.unlock()
+        if let finalError {
+            waiter?.resume(throwing: finalError)
+            cont?.finish(throwing: finalError)
         } else if let storedResponse {
             waiter?.resume(returning: storedResponse)
             cont?.finish()
-        } else {
-            let failure = ApiError.network("No answer")
-            waiter?.resume(throwing: failure)
-            cont?.finish(throwing: failure)
         }
-        storedSession?.finishTasksAndInvalidate()
+        owned?.finishTasksAndInvalidate()
     }
 }
