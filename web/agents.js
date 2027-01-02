@@ -1120,7 +1120,24 @@ async function loadPageEarlier() {
   try {
     const r = await getJSON(`api/workers/${encodeURIComponent(p.id)}?before=${p.firstId}`);
     if (P !== p) return;
-    const earlier = (r?.events || []).filter((ev) => ev.id == null || !p.byId.has(String(ev.id)));
+    const incoming = r?.events || [];
+    const incomingIds = new Set(incoming.filter((ev) => ev.id != null).map((ev) => String(ev.id)));
+    const replaced = new Set();
+    let cur = p.thread.firstElementChild;
+    while (cur) {
+      const next = cur.nextElementSibling;
+      const id = cur.dataset?.id || '';
+      if (id && incomingIds.has(id) && isPinnedCard(cur)) {
+        unobserveClips(cur);
+        unobserveCharts(cur);
+        releaseMedia(cur);
+        cur.remove();
+        replaced.add(id);
+      }
+      cur = next;
+    }
+    for (const id of replaced) p.byId.delete(id);
+    const earlier = incoming.filter((ev) => ev.id == null || !p.byId.has(String(ev.id)));
     if (!earlier.length) {
       p.firstId = 0;
       syncPageOlder();
@@ -1128,7 +1145,17 @@ async function loadPageEarlier() {
     }
     const prevH = p.main.scrollHeight;
     const prevTop = p.main.scrollTop;
-    const anchor = p.older.nextSibling;
+    const earlierMax = earlier.reduce((max, ev) => (typeof ev.id === 'number' ? Math.max(max, ev.id) : max), -Infinity);
+    let anchor = p.older.nextSibling;
+    if (Number.isFinite(earlierMax)) {
+      for (let n = p.older.nextSibling; n; n = n.nextElementSibling) {
+        const nid = Number(n.dataset?.id);
+        if (Number.isFinite(nid) && nid > earlierMax) {
+          anchor = n;
+          break;
+        }
+      }
+    }
     const frag = document.createDocumentFragment();
     const olderRenderer = new Renderer(frag);
     for (const ev of earlier) {
@@ -1287,6 +1314,10 @@ function resetTimeline() {
   syncPageJump();
 }
 
+function isPinnedCard(node) {
+  return node.classList.contains('asking') || (node.classList.contains('approval') && !node.classList.contains('settled'));
+}
+
 function trimPageDom() {
   if (!P) return false;
   const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
@@ -1296,7 +1327,7 @@ function trimPageDom() {
   while (cur) {
     const next = cur.nextElementSibling;
     const id = cur.dataset?.id || '';
-    const keep = cur.classList.contains('asking') || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+    const keep = isPinnedCard(cur);
     if (id && !keepIds.has(id) && !keep) {
       unobserveClips(cur);
       unobserveCharts(cur);
@@ -1310,7 +1341,7 @@ function trimPageDom() {
     let first = 0;
     for (let n = P.thread.firstElementChild; n; n = n.nextElementSibling) {
       const nid = Number(n.dataset?.id);
-      if (nid > 0) {
+      if (nid > 0 && keepIds.has(String(nid))) {
         first = nid;
         break;
       }
@@ -1370,7 +1401,12 @@ function add(events, reset = false) {
       P.raw = P.loadedEarlier ? P.raw.concat(fresh) : P.raw.concat(fresh).slice(-KEEP_PAGE);
       if (!P.loadedEarlier && P.byId.size > KEEP_PAGE + 60) {
         const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
-        for (const k of P.byId.keys()) if (!keepIds.has(k)) P.byId.delete(k);
+        const pinnedIds = new Set();
+        for (let n = P.thread.firstElementChild; n; n = n.nextElementSibling) {
+          const id = n.dataset?.id;
+          if (id && isPinnedCard(n)) pinnedIds.add(id);
+        }
+        for (const k of P.byId.keys()) if (!keepIds.has(k) && !pinnedIds.has(k)) P.byId.delete(k);
       }
       if (!P.loadedEarlier && P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) trimPageDom();
     }
@@ -2151,6 +2187,7 @@ export function closePage(swift = false) {
     sp.hidden = true;
     unobserveCharts(sp);
     unobserveClips(sp);
+    releaseMedia(sp);
     sp.replaceChildren();
     document.body.classList.remove('spage-open');
     syncAgentsTimer();
