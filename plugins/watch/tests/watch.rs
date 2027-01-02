@@ -178,3 +178,38 @@ async fn a_configured_serial() {
     assert!(log.lines().all(|l| l.starts_with("[\"-s\", \"R3CT1234\"")), "{log}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Warm service calls reuse the adb forward, and directional swipes reuse the cached screen size.
+#[tokio::test]
+async fn reuses_forward_port_and_caches_screen_size() {
+    let mut env = env::Env::lock();
+    let dir = fake_adb(&mut env, "warm");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(dir.join("port"), listener.local_addr().unwrap().port().to_string()).unwrap();
+    let reply = json!({"result": {"screen": true, "locked": false, "windows": []}}).to_string();
+    let r = reply.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            let _ = (&conn).write_all(format!("{r}\n").as_bytes());
+        }
+    });
+    std::fs::write(dir.join("shell.json"), json!({"wm size": "Physical size: 450x450\n"}).to_string()).unwrap();
+    let w = Watch::new(&toml::Table::new());
+    for _ in 0..2 {
+        assert!(!text(&w.run("ui_tree", &json!({}), &dir).await).1);
+    }
+    let log = std::fs::read_to_string(dir.join("log")).unwrap();
+    let forwards = log.lines().filter(|l| l.contains("\"forward\"") && l.contains("\"tcp:0\"")).count();
+    assert_eq!(forwards, 1, "{log}");
+    assert!(!log.contains("--remove"), "{log}");
+
+    for _ in 0..2 {
+        assert!(!text(&w.run("swipe", &json!({"direction": "up"}), &dir).await).1);
+    }
+    let log = std::fs::read_to_string(dir.join("log")).unwrap();
+    let sizes = log.lines().filter(|l| l.contains("shell") && l.contains("wm size")).count();
+    assert_eq!(sizes, 1, "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -40,12 +40,24 @@ if cmd == "get-state":
         sys.exit(1)
     print(state)
 elif cmd == "exec-out":
+    state = read("state", "device")
+    if state != "device":
+        print("error: device " + state, file=sys.stderr)
+        sys.exit(1)
     with open(os.path.join(d, "screen.png"), "rb") as f:
         sys.stdout.buffer.write(f.read())
 elif cmd == "forward":
+    state = read("state", "device")
+    if state != "device":
+        print("error: device " + state, file=sys.stderr)
+        sys.exit(1)
     if args[1] == "tcp:0":
         print(read("port"))
 elif cmd == "shell":
+    state = read("state", "device")
+    if state != "device":
+        print("error: device " + state, file=sys.stderr)
+        sys.exit(1)
     replies = json.loads(read("shell.json", "{}"))
     line = args[1]
     for prefix, out in replies.items():

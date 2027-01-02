@@ -2,13 +2,13 @@
 //! Screen, input, apps and media keys are adb shell commands; elements, text and volume go to the watch app's accessibility service, on a socket adb forwards.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use seimei_core::plugins::args::{mcp_result, mcp_value, opt_i64};
+use seimei_core::plugins::args::{mcp_value, opt_i64};
 use seimei_core::plugins::{Builtin, Fut, Session, int, shot_file};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, b64, chars, on_path, sh_quote, truthy};
@@ -35,6 +35,8 @@ const NO_SERVICE: &str = "seimei's accessibility service on the watch is off. Th
 
 pub struct Watch {
     serial: String,
+    forward: Mutex<Option<u16>>,
+    screen: Mutex<Option<(i64, i64)>>,
 }
 
 impl Builtin for Watch {
@@ -222,7 +224,7 @@ fn playback(s: &str) -> String {
 impl Watch {
     pub fn new(cfg: &toml::Table) -> Watch {
         let serial = cfg.get("serial").and_then(|s| s.as_str()).filter(|s| !s.is_empty()).unwrap_or(SERIAL);
-        Watch { serial: serial.to_string() }
+        Watch { serial: serial.to_string(), forward: Mutex::default(), screen: Mutex::default() }
     }
 
     async fn adb(&self, args: &[&str], secs: u64) -> Result<Vec<u8>, String> {
@@ -270,13 +272,50 @@ impl Watch {
 
     /// One request to the accessibility service on the watch: its result, or its error.
     async fn service(&self, req: Value) -> Result<Value, String> {
+        let cached = *self.forward.lock().unwrap();
+        if let Some(port) = cached {
+            match ask(port, &req).await {
+                Ok(v) => return Ok(v),
+                Err((false, e)) => return Err(e),
+                Err((true, _)) => {
+                    *self.forward.lock().unwrap() = None;
+                }
+            }
+        }
         let port = lossy(&self.adb(&["forward", "tcp:0", SOCKET], 30).await?);
         let port: u16 = port.parse().map_err(|_| format!("adb forward: {port}"))?;
-        let mut guard = ForwardGuard::new(self.serial.clone(), port);
         let got = ask(port, &req).await;
-        guard.disarm();
-        let _ = self.adb(&["forward", "--remove", &format!("tcp:{port}")], 20).await;
-        got
+        match got {
+            Ok(v) => {
+                *self.forward.lock().unwrap() = Some(port);
+                Ok(v)
+            }
+            Err((true, _)) => {
+                *self.forward.lock().unwrap() = None;
+                Err(NO_SERVICE.into())
+            }
+            Err((false, e)) => {
+                *self.forward.lock().unwrap() = Some(port);
+                Err(e)
+            }
+        }
+    }
+
+    async fn dispatch(&self, tool: &str, a: &Value, state: &Path) -> Result<Value, String> {
+        Ok(match tool {
+            "screen" => self.screen(a, state).await?,
+            "ui_tree" => {
+                let r = self.service(json!({"cmd": "tree"})).await?;
+                text(&describe_tree(&r, &as_text(&a["filter"])), false)
+            }
+            "tap" => text(&self.tap(a).await?, false),
+            "swipe" => text(&self.swipe(a).await?, false),
+            "key" => text(&self.key(a).await?, false),
+            "set_text" => text(&self.set_text(a).await?, false),
+            "open" => text(&self.open(a).await?, false),
+            "media" => text(&self.media(a).await?, false),
+            _ => text(&self.volume(a).await?, false),
+        })
     }
 
     /// One tool call; screenshots go to state/watch-shots.
@@ -285,30 +324,29 @@ impl Watch {
         if !known.contains(&tool) {
             return text(&format!("no such tool: {tool}"), true);
         }
-        if let Err(e) = self.ready().await {
-            return text(&e, true);
-        }
-        let done = match tool {
-            "screen" => return mcp_value(self.screen(a, state).await),
-            "ui_tree" => self.service(json!({"cmd": "tree"})).await.map(|r| describe_tree(&r, &as_text(&a["filter"]))),
-            "tap" => self.tap(a).await,
-            "swipe" => self.swipe(a).await,
-            "key" => self.key(a).await,
-            "set_text" => self.set_text(a).await,
-            "open" => self.open(a).await,
-            "media" => self.media(a).await,
-            _ => self.volume(a).await,
+        // Preflight only on transport failures, so a warm call skips `adb get-state`.
+        let done = match self.dispatch(tool, a, state).await {
+            Ok(v) => Ok(v),
+            Err(e) if needs_ready(&e) => match self.ready().await {
+                Ok(()) => self.dispatch(tool, a, state).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
         };
-        mcp_result(done)
+        mcp_value(done)
     }
 
     async fn screen(&self, a: &Value, state: &Path) -> Result<Value, String> {
         let png = self.adb(&["exec-out", "screencap", "-p"], SLOW).await?;
         let (w, h) = png_size(&png).ok_or_else(|| format!("screencap gave no PNG: {}", chars(&lossy(&png), 200)))?;
-        let path = shot_file(&state.join("watch-shots"), &png, "image/png")?;
+        let (shots, bytes) = (state.join("watch-shots"), png.clone());
+        let path = tokio::task::spawn_blocking(move || shot_file(&shots, &bytes, "image/png"))
+            .await
+            .map_err(|e| e.to_string())??;
         let note = format!("{}\nThe watch's screen, {w}x{h}; tap and swipe take pixels of this image.", path.display());
         if truthy(&a["show"]) {
-            return Ok(json!({"content": [{"type": "image", "data": b64(&png), "mimeType": "image/png"},
+            let encoded = tokio::task::spawn_blocking(move || b64(&png)).await.map_err(|e| e.to_string())?;
+            return Ok(json!({"content": [{"type": "image", "data": encoded, "mimeType": "image/png"},
                                          {"type": "text", "text": note}], "isError": false}));
         }
         Ok(text(&note, false))
@@ -342,8 +380,7 @@ impl Watch {
         let xy = if dir.is_empty() {
             [pixel(a, "x1")?, pixel(a, "y1")?, pixel(a, "x2")?, pixel(a, "y2")?]
         } else {
-            let size = self.shell(&["wm", "size"]).await?;
-            let (w, h) = screen_size(&size).ok_or(format!("wm size: {size}"))?;
+            let (w, h) = self.screen_size().await?;
             stroke(&dir, w, h).ok_or("direction is up, down, left or right")?
         };
         let mut words: Vec<String> = vec!["input".into(), "swipe".into()];
@@ -425,69 +462,46 @@ impl Watch {
         }
         self.service(req).await.map(|r| describe_volume(&r))
     }
-}
 
-/// Removes a dynamic adb forward when the request future is cancelled mid-flight.
-struct ForwardGuard {
-    serial: String,
-    port: u16,
-    armed: bool,
-    remove: fn(&str, u16),
-}
-
-impl ForwardGuard {
-    fn new(serial: String, port: u16) -> ForwardGuard {
-        ForwardGuard { serial, port, armed: true, remove: spawn_forward_remove }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ForwardGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            (self.remove)(&self.serial, self.port);
+    async fn screen_size(&self) -> Result<(i64, i64), String> {
+        if let Some(size) = *self.screen.lock().unwrap() {
+            return Ok(size);
         }
+        let size = self.shell(&["wm", "size"]).await?;
+        let wh = screen_size(&size).ok_or(format!("wm size: {size}"))?;
+        *self.screen.lock().unwrap() = Some(wh);
+        Ok(wh)
     }
 }
 
-fn spawn_forward_remove(serial: &str, port: u16) {
-    let args = ["-s".to_string(), serial.to_string(), "forward".into(), "--remove".into(), format!("tcp:{port}")];
-    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(async move {
-            let _ = run(&args, 20).await;
-        });
-    } else {
-        let _ = std::process::Command::new("adb")
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+fn needs_ready(e: &str) -> bool {
+    let low = e.to_lowercase();
+    low.contains("device offline")
+        || low.contains("no devices")
+        || low.contains("device not found")
+        || low.contains("unauthorized")
+        || low.contains("device still authorizing")
 }
 
 /// One JSON line each way on the forwarded socket. adb closes it at once when nothing on the watch listens.
-async fn ask(port: u16, req: &Value) -> Result<Value, String> {
+async fn ask(port: u16, req: &Value) -> Result<Value, (bool, String)> {
     let conn = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(("127.0.0.1", port))).await;
-    let Ok(Ok(conn)) = conn else { return Err(NO_SERVICE.into()) };
+    let Ok(Ok(conn)) = conn else { return Err((true, NO_SERVICE.into())) };
     let (rd, mut wr) = conn.into_split();
-    wr.write_all(format!("{req}\n").as_bytes()).await.map_err(|_| NO_SERVICE.to_string())?;
+    wr.write_all(format!("{req}\n").as_bytes()).await.map_err(|_| (true, NO_SERVICE.to_string()))?;
     let mut line = String::new();
     let mut rd = tokio::io::BufReader::new(rd);
     match tokio::time::timeout(Duration::from_secs(SLOW), rd.read_line(&mut line)).await {
         Ok(Ok(_)) => {}
-        Ok(Err(_)) => return Err(NO_SERVICE.into()),
-        Err(_) => return Err(format!("The watch's accessibility service did not answer in {SLOW} s.")),
+        Ok(Err(_)) => return Err((false, NO_SERVICE.into())),
+        Err(_) => return Err((false, format!("The watch's accessibility service did not answer in {SLOW} s."))),
     }
     if line.trim().is_empty() {
-        return Err(NO_SERVICE.into());
+        return Err((false, NO_SERVICE.into()));
     }
-    let out: Value = serde_json::from_str(&line).map_err(|e| format!("the service's answer: {e}"))?;
+    let out: Value = serde_json::from_str(&line).map_err(|e| (false, format!("the service's answer: {e}")))?;
     if let Some(e) = out.get("error") {
-        return Err(as_text(e));
+        return Err((false, as_text(e)));
     }
     Ok(out.get("result").cloned().unwrap_or(Value::Null))
 }
@@ -524,21 +538,11 @@ mod tests {
     }
 
     #[test]
-    fn forward_guard_removes_port_only_when_cancelled() {
-        use std::sync::Mutex;
-        static REMOVED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
-        fn record(serial: &str, port: u16) {
-            REMOVED.lock().unwrap().push((serial.to_string(), port));
-        }
-        REMOVED.lock().unwrap().clear();
-        {
-            let mut g = ForwardGuard { serial: "s1".into(), port: 41234, armed: true, remove: record };
-            g.disarm();
-        }
-        assert!(REMOVED.lock().unwrap().is_empty());
-        {
-            let _g = ForwardGuard { serial: "s1".into(), port: 41235, armed: true, remove: record };
-        }
-        assert_eq!(*REMOVED.lock().unwrap(), vec![("s1".to_string(), 41235)]);
+    fn only_device_transport_failures_trigger_a_ready_retry() {
+        assert!(needs_ready("error: device offline"));
+        assert!(needs_ready("error: device unauthorized"));
+        assert!(needs_ready("adb: no devices/emulators found"));
+        assert!(!needs_ready(NO_SERVICE));
+        assert!(!needs_ready("That is a password field: the user fills it."));
     }
 }
