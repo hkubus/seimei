@@ -203,6 +203,10 @@ pub fn secret_hash(secret: &str) -> String {
 }
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
+/// DNS resolution for a push endpoint must not hang a fanout.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded retries for transient APNs failures, after the first try.
+const APNS_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 const NTFY_TIMEOUT: Duration = Duration::from_secs(8);
 /// Suppresses identical non-approval pushes fired back-to-back within this window.
 const DEDUP_WINDOW: f64 = 10.0;
@@ -324,6 +328,8 @@ impl Apns {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .http2_prior_knowledge()
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .http2_keep_alive_while_idle(true)
                 .build()
                 .expect("an HTTP client")
         })
@@ -370,32 +376,52 @@ impl Apns {
                 tag_hash(tag)
             };
             let base = if rec["sandbox"] == true { &self.sandbox } else { &self.base };
-            let r = self
-                .client()
-                .post(format!("{base}/3/device/{}", rec["apns"].as_str().unwrap_or("")))
-                .header("authorization", format!("bearer {jwt}"))
-                .header("apns-topic", field("topic")?)
-                .header("apns-push-type", if cancel { "background" } else { "alert" })
-                .header("apns-priority", if cancel || s("alert") == "0" { "5" } else { "10" })
-                .header("apns-expiration", (now() as u64 + ttl).to_string())
-                .header("apns-collapse-id", collapse)
-                .header("content-type", "application/json")
-                .body(shorten(data, MAX_APNS, |d| serde_json::to_vec(&apns_payload(d)).unwrap()))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            let status = r.status().as_u16();
-            if status == 200 {
-                return Ok("ok");
+            let url = format!("{base}/3/device/{}", rec["apns"].as_str().unwrap_or(""));
+            let body = shorten(data, MAX_APNS, |d| serde_json::to_vec(&apns_payload(d)).unwrap());
+            let topic = field("topic")?;
+            let expiration = (now() as u64 + ttl).to_string();
+            let mut delay = 0usize;
+            loop {
+                let r = self
+                    .client()
+                    .post(&url)
+                    .header("authorization", format!("bearer {jwt}"))
+                    .header("apns-topic", &topic)
+                    .header("apns-push-type", if cancel { "background" } else { "alert" })
+                    .header("apns-priority", if cancel || s("alert") == "0" { "5" } else { "10" })
+                    .header("apns-expiration", &expiration)
+                    .header("apns-collapse-id", &collapse)
+                    .header("content-type", "application/json")
+                    .body(body.clone())
+                    .send()
+                    .await;
+                let r = match r {
+                    Ok(r) => r,
+                    Err(_e) if delay < APNS_RETRY_DELAYS.len() => {
+                        tokio::time::sleep(APNS_RETRY_DELAYS[delay]).await;
+                        delay += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                let status = r.status().as_u16();
+                if status == 200 {
+                    return Ok("ok");
+                }
+                let body: Value = r.json().await.unwrap_or_default();
+                let reason = body["reason"].as_str().unwrap_or("");
+                if status == 410
+                    || (status == 400 && matches!(reason, "BadDeviceToken" | "Unregistered" | "DeviceTokenNotForTopic"))
+                {
+                    return Ok("gone");
+                }
+                if status >= 500 && delay < APNS_RETRY_DELAYS.len() {
+                    tokio::time::sleep(APNS_RETRY_DELAYS[delay]).await;
+                    delay += 1;
+                    continue;
+                }
+                return Err(format!("{status} {reason}"));
             }
-            let body: Value = r.json().await.unwrap_or_default();
-            let reason = body["reason"].as_str().unwrap_or("");
-            if status == 410
-                || (status == 400 && matches!(reason, "BadDeviceToken" | "Unregistered" | "DeviceTokenNotForTopic"))
-            {
-                return Ok("gone");
-            }
-            Err(format!("{status} {reason}"))
         }
         .await;
         res.unwrap_or_else(|e: String| {
@@ -442,6 +468,53 @@ pub struct WebPush {
     pub_key: std::sync::OnceLock<String>,
     jwts: Mutex<HashMap<String, (String, f64)>>,
     allow_loopback: bool,
+    http: std::sync::OnceLock<reqwest::Client>,
+}
+
+/// Resolves Web Push endpoints while refusing private and loopback addresses and bounding DNS time.
+struct SafeResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for SafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let lookup_host = host.clone();
+            let resolved = tokio::time::timeout(DNS_TIMEOUT, async move {
+                match tokio::net::lookup_host((lookup_host.as_str(), 0)).await {
+                    Ok(addrs) => Ok::<Vec<std::net::SocketAddr>, std::io::Error>(addrs.collect()),
+                    Err(e) => Err(e),
+                }
+            })
+            .await;
+            let addrs: Vec<std::net::SocketAddr> = match resolved {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(e)) => return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
+                Err(_) => {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("resolve {host}: timed out"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{host} did not resolve"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_loopback && addrs.iter().any(|a| crate::voice::web::private(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("push endpoint {host} resolves to a private or loopback address"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
 }
 
 /// Maximum cached VAPID JWT origins so distinct endpoints cannot grow memory without bound.
@@ -461,6 +534,7 @@ impl WebPush {
             pub_key: std::sync::OnceLock::new(),
             jwts: Mutex::new(HashMap::new()),
             allow_loopback: false,
+            http: std::sync::OnceLock::new(),
         }
     }
 
@@ -473,6 +547,17 @@ impl WebPush {
     /// Whether `endpoint` is permitted for this WebPush instance.
     pub fn valid_endpoint(&self, endpoint: &str) -> bool {
         valid_endpoint_with(endpoint, self.allow_loopback)
+    }
+
+    fn client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(PUSH_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(SafeResolver { allow_loopback: self.allow_loopback })
+                .build()
+                .expect("a web push client")
+        })
     }
 
     /// The VAPID key, made and saved (0600) on first use. A file that does not parse is kept as .bad, so the new key outlives a restart.
@@ -546,29 +631,20 @@ impl WebPush {
             )?;
             let u = url::Url::parse(endpoint).map_err(|e| e.to_string())?;
             let host = u.host_str().ok_or("no host")?.trim_matches(['[', ']']).to_string();
-            let port = u.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(|e| format!("resolve {host}: {e}"))?
-                .collect();
-            if addrs.is_empty() {
-                return Err(format!("{host} did not resolve"));
-            }
-            if !self.allow_loopback && addrs.iter().any(|a| crate::voice::web::private(a.ip())) {
+            // IP literals may bypass the DNS resolver, so refuse private ones before sending.
+            if !self.allow_loopback
+                && let Ok(ip) = host.parse::<std::net::IpAddr>()
+                && crate::voice::web::private(ip)
+            {
                 return Err(format!("push endpoint {host} resolves to a private or loopback address"));
             }
-            let mut builder =
-                reqwest::Client::builder().timeout(PUSH_TIMEOUT).redirect(reqwest::redirect::Policy::none());
-            if host.parse::<std::net::IpAddr>().is_err() {
-                builder = builder.resolve_to_addrs(&host, &addrs);
-            }
-            let client = builder.build().map_err(|e| e.to_string())?;
             let audience = u.origin().ascii_serialization();
             let urgent = matches!(data.get("kind").and_then(Value::as_str), Some("approval" | "urgent"));
             let tag = data.get("tag").and_then(Value::as_str).unwrap_or("");
             // A later message on the same topic replaces one still waiting (Topic allows 32 url-safe chars).
             let topic = tag_hash(tag);
-            let r = client
+            let r = self
+                .client()
                 .post(endpoint)
                 .timeout(PUSH_TIMEOUT)
                 .header("Content-Encoding", "aes128gcm")
