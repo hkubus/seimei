@@ -48,11 +48,20 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         private set
     var muted by mutableStateOf(false)
         private set
-    /** Whether the waveform levels UI is visible; false skips 12.5 Hz list allocations while unseen. */
+    /** Whether the waveform levels UI is visible; false skips 12.5 Hz snapshot updates while unseen. */
     @Volatile var trackLevels = true
+    private val levelLock = Any()
+    private val levelRing = FloatArray(BARS)
+    @Volatile private var levelSnapshot = FloatArray(BARS)
+    private var waveformTick by mutableStateOf(0)
+    /** The waveform buffer for a Canvas draw; reading [waveformTick] there invalidates only the drawing. */
+    fun levelsNow(): FloatArray {
+        if (waveformTick < 0) return FloatArray(BARS)
+        return levelSnapshot
+    }
     /** The last levels, 0 to 1, newest last: the user's voice, or the partner's while it plays. */
-    var levels by mutableStateOf(List(BARS) { 0f })
-        private set
+    val levels: FloatArray
+        get() = levelsNow()
     var seconds by mutableStateOf(0)
         private set
     /** When the call started, in unix seconds: a chat card with a turn since then is this call's. */
@@ -77,7 +86,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     private val log = Playlog()
     private val jitter = Jitter()
     // Each chunk carries the cut it belongs to: a chunk from before a cut never plays.
-    private val queue = LinkedBlockingQueue<Chunk>()
+    private val queue = LinkedBlockingQueue<Chunk>(MAX_QUEUE)
     // Around the track's writes and its flush, so a cut drops everything at once and the count of written frames stays true.
     private val trackLock = Any()
     // Frames written since the last flush: less the play head, what the track still holds. The partner's audio ends at partnerEnd, silence follows.
@@ -102,8 +111,10 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     private val effects = ArrayList<AudioEffect>()
     private var focus: AudioFocusRequest? = null
     private var mode = AudioManager.MODE_NORMAL
-    // The partner's last line is done: its next words start a new one.
-    @Volatile private var lineDone = false
+    // The bridge's state for off-main reads without touching Compose snapshot state.
+    @Volatile private var rawState = "connecting"
+    // The partner's last line is done (main thread only): its next words start a new one.
+    private var lineDone = false
     @Volatile private var heard = 0f
     // For the stats in the server log.
     @Volatile private var got = 0
@@ -126,8 +137,10 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     }
     // The effects the platform runs on the microphone's stream, read once it records.
     @Volatile private var fx = emptyList<String>()
-    // The app's own echo canceller, or null when this build has none: then the platform's runs, where the phone has one.
-    private val canceller = Aec.make()
+    // The app's own echo canceller, allocated in start() after audio devices succeed so a failed start never leaks native heap.
+    @Volatile private var canceller: Aec? = null
+    // Reused on the voice-mic thread to serialize PCM16 frames without 128 KB/s allocations.
+    private val micBytes = ByteArray(Voice.FRAME * 2)
     // The microphone's power before and after the app's canceller while the partner plays, for the stats: the echo it removes.
     private var echoIn = 0.0
     // A watch's speaker: the partner's audio goes through a [Shelf] as it comes in, so the canceller's reference is what plays.
@@ -152,7 +165,17 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
             text(Voice.up("barge"))
         }
         override fun send(f: ShortArray) {
-            if (open) ws?.send(Voice.bytes(f).toByteString())
+            if (!open) return
+            val w = ws ?: return
+            val need = f.size * 2
+            val out = if (need == micBytes.size) micBytes else ByteArray(need)
+            var j = 0
+            for (x in f) {
+                val v = x.toInt()
+                out[j++] = (v and 0xff).toByte()
+                out[j++] = ((v ushr 8) and 0xff).toByte()
+            }
+            w.send(out.toByteString(0, need))
         }
     })
 
@@ -172,29 +195,46 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         }
         if (r.state != AudioRecord.STATE_INITIALIZED) return false.also { r.release(); unroute() }
         rec = r
-        // isAvailable() is false on phones that run their canceller below the app; create() says for itself.
-        // With the app's own canceller, the platform's are made only to switch them off: two cancellers would fight.
-        val on = canceller == null
-        aec = attach(r.audioSessionId, on) { AcousticEchoCanceler.create(it) }
-        ns = attach(r.audioSessionId, on) { NoiseSuppressor.create(it) }
-        // With an echo canceller, the partner's voice does not come back: the user can talk over it, and the mic goes up live.
-        up.gate = canceller == null && aec != "on"
         val outMin = AudioTrack.getMinBufferSize(Voice.RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // In the microphone's session, so an echo canceller that works per session hears what plays.
         // Room for what goes ahead of the play head ([AHEAD_MS]): a burst after a late stretch waits in the jitter buffer.
-        track = try {
+        val t = try {
             AudioTrack.Builder().setAudioAttributes(ATTRS)
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(Voice.RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                 .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(outMin, Voice.RATE * 2 * TRACK_MS / 1000))
                 .setSessionId(r.audioSessionId).build().also(::threshold)
         } catch (e: Exception) {
-            for (fx in effects) fx.release()
+            rec = null
             r.release()
             unroute()
             return false
         }
-        ws = api.socket(Voice.path(speed), listener)
+        track = t
+        // Allocate native APM only after both audio devices succeed so a failed start cannot leak it.
+        val c = Aec.make()
+        canceller = c
+        // isAvailable() is false on phones that run their canceller below the app; create() says for itself.
+        // With the app's own canceller, the platform's are made only to switch them off: two cancellers would fight.
+        val on = c == null
+        aec = attach(r.audioSessionId, on) { AcousticEchoCanceler.create(it) }
+        ns = attach(r.audioSessionId, on) { NoiseSuppressor.create(it) }
+        // With an echo canceller, the partner's voice does not come back: the user can talk over it, and the mic goes up live.
+        up.gate = c == null && aec != "on"
+        ws = try {
+            api.socket(Voice.path(speed), listener)
+        } catch (e: Exception) {
+            for (fx in effects) fx.release()
+            effects.clear()
+            canceller = null
+            c?.release()
+            track = null
+            t.release()
+            rec = null
+            r.release()
+            unroute()
+            return false
+        }
         Thread(::record, "voice-mic").start()
         Thread(::playback, "voice-out").start()
         return true
@@ -272,8 +312,14 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         }
     }
 
+    private var lastSec = 0
+    private var lastTalking = false
+    private var lastPlaying = false
+
     private fun record() {
         val r = rec ?: return
+        // Pool larger than Uplink's GATE_KEEP (15) so gated frames never alias the live capture buffer.
+        val framePool = Array(Voice.GATE_KEEP + 2) { ShortArray(Voice.FRAME) }
         var frames = 0
         try {
             r.startRecording()
@@ -284,7 +330,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                 emptyList()
             }
             while (running) {
-                val buf = ShortArray(Voice.FRAME)
+                val buf = framePool[frames % framePool.size]
                 var n = 0
                 while (n < buf.size && running) {
                     val k = r.read(buf, n, buf.size - n)
@@ -311,7 +357,15 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
             try { r.stop() } catch (e: IllegalStateException) {}
             for (e in effects) e.release()
             r.release()
-            if (alive.decrementAndGet() == 0) canceller?.release()
+            releaseCancellerIfDone()
+        }
+    }
+
+    private fun releaseCancellerIfDone() {
+        if (alive.decrementAndGet() == 0) {
+            val c = canceller
+            canceller = null
+            c?.release()
         }
     }
 
@@ -336,14 +390,29 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     private fun tick(frames: Int) {
         val p = synchronized(lock) { log.playing(now()) }
         val t = !muted && up.barge.talking()
-        if (trackLevels) {
+        val wave = trackLevels
+        if (wave) {
             val l = if (muted) 0f else if (p && !t) heard else up.mic
-            levels = levels.drop(1) + l
+            val next = FloatArray(BARS)
+            synchronized(levelLock) {
+                for (i in 1 until BARS) levelRing[i - 1] = levelRing[i]
+                levelRing[BARS - 1] = l
+                levelRing.copyInto(next)
+            }
+            levelSnapshot = next
         }
         val sec = frames / 50
-        if (sec != seconds) seconds = sec
-        if (t != talking) talking = t
-        if (p != playing) playing = p
+        val changed = sec != lastSec || t != lastTalking || p != lastPlaying
+        if (!wave && !changed) return
+        lastSec = sec
+        lastTalking = t
+        lastPlaying = p
+        main.post {
+            if (wave) waveformTick++
+            if (sec != seconds) seconds = sec
+            if (t != talking) talking = t
+            if (p != playing) playing = p
+        }
     }
 
     /**
@@ -434,10 +503,12 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                 }
             }
         } catch (e: InterruptedException) {
+        } catch (e: RuntimeException) {
+            if (running) finish("Audio playback stopped")
         } finally {
             try { t.stop() } catch (e: IllegalStateException) {}
             t.release()
-            if (alive.decrementAndGet() == 0) canceller?.release()
+            releaseCancellerIfDone()
         }
     }
 
@@ -528,8 +599,10 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
         open = false
         running = false
         unroute()
+        rawState = "ended"
         main.post {
             saying = ""
+            lineDone = false
             state = "ended"
             host.ended(this, why)
         }
@@ -542,32 +615,40 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             if (!running) return
-            val s = Voice.samples(bytes.toByteArray())
-            if (s.isEmpty()) return
+            val n = bytes.size / 2
+            if (n == 0) return
+            val s = ShortArray(n)
+            for (i in 0 until n) {
+                val lo = bytes[i * 2].toInt() and 0xff
+                val hi = bytes[i * 2 + 1].toInt()
+                s[i] = ((hi shl 8) or lo).toShort()
+            }
             shelf?.run(s)
             val secs = s.size.toDouble() / Voice.RATE
             synchronized(lock) { jitter.arrived(secs, now()) }
             heard = Voice.level(s)
             got++
             played += secs
-            queue.add(Chunk(gen, s, frameDb(s)))
+            val chunk = Chunk(gen, s, frameDb(s))
+            while (!queue.offer(chunk)) queue.poll()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             when (val m = VoiceMsg.parse(text)) {
                 is VoiceMsg.State -> {
-                    state = m.state
+                    rawState = m.state
+                    main.post { state = m.state }
                     if (m.state == "ended") finish("")
                 }
                 VoiceMsg.Flush -> {
                     flushes++
                     cut()
                 }
-                is VoiceMsg.Saying -> {
+                is VoiceMsg.Saying -> main.post {
                     if (lineDone) clearSaying()
                     saying += m.text
                 }
-                is VoiceMsg.Said -> if (m.who == "partner") lineDone = true
+                is VoiceMsg.Said -> if (m.who == "partner") main.post { lineDone = true }
                 is VoiceMsg.Error -> main.post { host.tell(m.text) }
                 is VoiceMsg.Mute -> main.post { mute(m.muted) }
                 null -> {}
@@ -576,16 +657,17 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(1000, null)
-            finish(if (state == "connecting") "Couldn't start the call" else "")
+            finish(if (rawState == "connecting") "Couldn't start the call" else "")
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            finish(if (state == "connecting") "Couldn't start the call" else "")
+            finish(if (rawState == "connecting") "Couldn't start the call" else "")
         }
     }
 
     companion object {
         const val BARS = 26
+        private const val MAX_QUEUE = 250
         private const val FRAME_MS = 20
         private val LABELS = mapOf("connecting" to "Connecting…", "listening" to "Listening", "speaking" to "Speaking", "reconnecting" to "Reconnecting…")
         /** The app's numbers go to the server log this often, and at hang-up. */
