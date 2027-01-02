@@ -107,9 +107,41 @@ type MdParseCache = HashMap<(u64, usize, bool), Arc<[Block]>>;
 type MathImgEntry = Option<(Arc<RenderImage>, f32, f32)>;
 type InlineRunsCache = HashMap<(u64, u32, u32, u32), Arc<BuiltInlines>>;
 
+#[derive(Default)]
+struct MathImgLru {
+    clock: u64,
+    entries: HashMap<(u64, String), (u64, MathImgEntry)>,
+}
+
+impl MathImgLru {
+    fn get(&mut self, key: &(u64, String)) -> Option<MathImgEntry> {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = stamp;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: (u64, String), val: MathImgEntry, cap: usize) -> Option<Arc<RenderImage>> {
+        self.clock = self.clock.wrapping_add(1);
+        let mut evicted = None;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= cap.max(1)
+            && let Some(oldest_key) = self.entries.iter().min_by_key(|(_, (stamp, _))| *stamp).map(|(k, _)| k.clone())
+            && let Some((_, old)) = self.entries.remove(&oldest_key)
+        {
+            evicted = old.map(|(image, _, _)| image);
+        }
+        if let Some((_, prev)) = self.entries.insert(key, (self.clock, val)) {
+            evicted = prev.map(|(image, _, _)| image);
+        }
+        evicted
+    }
+}
+
 thread_local! {
     static MD_PARSE_CACHE: RefCell<MdParseCache> = RefCell::new(HashMap::new());
-    static MATH_IMG_CACHE: RefCell<HashMap<(u64, String), MathImgEntry>> = RefCell::new(HashMap::new());
+    static MATH_IMG_CACHE: RefCell<MathImgLru> = RefCell::new(MathImgLru::default());
     static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
     static ROOT_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
     static FRAME_BLOCKS: RefCell<Vec<PaintedTextBlock>> = const { RefCell::new(Vec::new()) };
@@ -372,7 +404,7 @@ pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
     INLINE_RUNS_CACHE.with(|c| c.borrow_mut().clear());
     let mut images = Vec::new();
     MATH_IMG_CACHE.with(|c| {
-        for (_, entry) in c.borrow_mut().drain() {
+        for (_, (_, entry)) in std::mem::take(&mut c.borrow_mut().entries) {
             if let Some((img, _, _)) = entry {
                 images.push(img);
             }
@@ -405,6 +437,9 @@ fn hsla_bits(c: Hsla) -> u32 {
 }
 
 fn cached_parse_markdown(src: &str, live: bool) -> Arc<[Block]> {
+    if live {
+        return parse_markdown(src, true).into();
+    }
     let mut h = DefaultHasher::new();
     src.hash(&mut h);
     let key = (h.finish(), src.len(), live);
@@ -433,7 +468,7 @@ pub fn render_markdown(
     let blocks = cached_parse_markdown(src, live);
     let mut root = div().w_full().min_w_0().flex().flex_col().gap(px(10.0));
     for (idx, block) in blocks.iter().enumerate() {
-        root = root.child(render_block(block, &format!("{id_prefix}-b{idx}"), theme.text, theme, media, cx));
+        root = root.child(render_block(block, &format!("{id_prefix}-b{idx}"), theme.text, theme, media, live, cx));
     }
     root
 }
@@ -444,6 +479,7 @@ fn render_block(
     base_color: Hsla,
     t: &SeimeiTheme,
     media: &MediaMap,
+    live: bool,
     cx: &mut Context<SeimeiApp>,
 ) -> AnyElement {
     match block {
@@ -453,7 +489,7 @@ fn render_block(
                 2 => (18.0, 24.0),
                 _ => (16.0, 22.0),
             };
-            render_inlines(content, key, sz, lh, FontWeight::SEMIBOLD, base_color, t, media, cx)
+            render_inlines(content, key, sz, lh, FontWeight::SEMIBOLD, base_color, t, media, live, cx)
                 .mt(px(6.0))
                 .into_any_element()
         }
@@ -463,10 +499,17 @@ fn render_block(
             {
                 return render_display_math(tex, key, base_color, t).into_any_element();
             }
-            render_inlines(inlines, key, 16.0, 24.0, FontWeight::NORMAL, base_color, t, media, cx).into_any_element()
+            render_inlines(inlines, key, 16.0, 24.0, FontWeight::NORMAL, base_color, t, media, live, cx)
+                .into_any_element()
         }
         Block::CodeBlock { lang, code } => render_code_block(lang, code, key, t, cx).into_any_element(),
-        Block::DisplayMath(tex) => render_display_math(tex, key, base_color, t).into_any_element(),
+        Block::DisplayMath { tex, pending } => {
+            if *pending {
+                div().w_full().max_w(px(560.0)).h(px(180.0)).rounded(px(M3Shape::LG)).bg(t.container).into_any_element()
+            } else {
+                render_display_math(tex, key, base_color, t).into_any_element()
+            }
+        }
         Block::Chart { src, pending } => {
             if *pending {
                 div().w_full().max_w(px(560.0)).h(px(180.0)).rounded(px(M3Shape::LG)).bg(t.container).into_any_element()
@@ -486,7 +529,7 @@ fn render_block(
                 .flex_col()
                 .gap(px(6.0));
             for (i, b) in inner.iter().enumerate() {
-                q = q.child(render_block(b, &format!("{key}-q{i}"), t.text_2, t, media, cx));
+                q = q.child(render_block(b, &format!("{key}-q{i}"), t.text_2, t, media, live, cx));
             }
             q.into_any_element()
         }
@@ -496,7 +539,7 @@ fn render_block(
                 let bullet = if *ordered { format!("{}.", start + idx) } else { "\u{2022}".into() };
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
                 for (bi, b) in blocks.iter().enumerate() {
-                    body = body.child(render_block(b, &format!("{key}-li{idx}-{bi}"), base_color, t, media, cx));
+                    body = body.child(render_block(b, &format!("{key}-li{idx}-{bi}"), base_color, t, media, live, cx));
                 }
                 list = list.child(
                     div()
@@ -517,7 +560,7 @@ fn render_block(
             }
             list.into_any_element()
         }
-        Block::Table { headers, rows } => render_table(headers, rows, key, t, media, cx).into_any_element(),
+        Block::Table { headers, rows } => render_table(headers, rows, key, t, media, live, cx).into_any_element(),
         Block::Rule => div().w_full().h(px(1.0)).my(px(6.0)).bg(t.container_high).into_any_element(),
     }
 }
@@ -532,13 +575,10 @@ fn render_display_math(tex: &str, key: &str, color: Hsla, t: &SeimeiTheme) -> gp
         if let Some(hit) = map.get(&cache_key) {
             return hit.clone();
         }
-        let img = render_latex_svg(tex, true, &hex, 18.0).and_then(|ms| charts::rasterize_svg(&ms.svg, 2.0));
-        if map.len() >= 64 {
-            let evicted: Vec<Arc<RenderImage>> =
-                map.drain().filter_map(|(_, entry)| entry.map(|(image, _, _)| image)).collect();
-            crate::memory::queue_drop_render_images(evicted);
+        let img = render_latex_svg(tex, true, &hex, 18.0).and_then(|ms| charts::rasterize_svg_uncached(&ms.svg, 2.0));
+        if let Some(evicted) = map.insert(cache_key, img.clone(), 64) {
+            crate::memory::queue_drop_render_image(evicted);
         }
-        map.insert(cache_key, img.clone());
         img
     });
     if let Some((render_img, w, h)) = cached {
@@ -664,6 +704,7 @@ fn render_table(
     key: &str,
     t: &SeimeiTheme,
     media: &MediaMap,
+    live: bool,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
     let cols = headers.len().max(1);
@@ -748,6 +789,7 @@ fn render_table(
                     t.text_2,
                     t,
                     media,
+                    live,
                     cx,
                 ),
             ));
@@ -768,6 +810,7 @@ fn render_table(
                 t.text,
                 t,
                 media,
+                live,
                 cx,
             )));
         }
@@ -836,7 +879,20 @@ struct BuiltInlinesMut {
     code_ranges: Vec<Range<usize>>,
 }
 
+#[cfg(test)]
 fn cached_build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiTheme) -> Arc<BuiltInlines> {
+    cached_build_inline_runs_with_live(inlines, base_color, t, false)
+}
+
+fn cached_build_inline_runs_with_live(
+    inlines: &[Inline],
+    base_color: Hsla,
+    t: &SeimeiTheme,
+    live: bool,
+) -> Arc<BuiltInlines> {
+    if live {
+        return Arc::new(build_inline_runs(inlines, base_color, t));
+    }
     let mut h = DefaultHasher::new();
     inlines.hash(&mut h);
     let key = (h.finish(), hsla_bits(base_color), hsla_bits(t.primary), hsla_bits(t.text));
@@ -1303,9 +1359,10 @@ pub(crate) fn render_styled_segment(
     weight: FontWeight,
     color: Hsla,
     t: &SeimeiTheme,
+    live: bool,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
-    let built = cached_build_inline_runs(segment, color, t);
+    let built = cached_build_inline_runs_with_live(segment, color, t, live);
     let wrap = div()
         .w_full()
         .min_w_0()
@@ -1424,11 +1481,12 @@ fn render_inlines(
     color: Hsla,
     t: &SeimeiTheme,
     media: &MediaMap,
+    live: bool,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
     let has_images = inlines.iter().any(|i| matches!(i, Inline::LocalImage { .. }));
     if !has_images {
-        return render_styled_segment(inlines, key, size, lh, weight, color, t, cx);
+        return render_styled_segment(inlines, key, size, lh, weight, color, t, live, cx);
     }
 
     let mut col = div().w_full().flex().flex_col().gap(px(6.0));
@@ -1445,6 +1503,7 @@ fn render_inlines(
                     weight,
                     color,
                     t,
+                    live,
                     cx,
                 ));
                 seg_idx += 1;
@@ -1462,6 +1521,7 @@ fn render_inlines(
             weight,
             color,
             t,
+            live,
             cx,
         ));
     }
@@ -1600,5 +1660,24 @@ mod tests {
         let a = cached_build_inline_runs(&inlines, t.text, &t);
         let b = cached_build_inline_runs(&inlines, t.text, &t);
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn live_markdown_bypasses_shared_parse_and_inline_run_caches() {
+        clear_caches();
+        let t = SeimeiTheme::default();
+        let _ = cached_parse_markdown("streaming **draft**", true);
+        let inlines = parse_inlines("streaming **draft**");
+        let _ = cached_build_inline_runs_with_live(&inlines, t.text, &t, true);
+        MD_PARSE_CACHE.with(|c| assert!(c.borrow().is_empty(), "live parse must not poison MD_PARSE_CACHE"));
+        INLINE_RUNS_CACHE
+            .with(|c| assert!(c.borrow().is_empty(), "live inline runs must not poison INLINE_RUNS_CACHE"));
+
+        // Static rendering still caches.
+        let _ = cached_parse_markdown("static **draft**", false);
+        let _ = cached_build_inline_runs_with_live(&inlines, t.text, &t, false);
+        MD_PARSE_CACHE.with(|c| assert_eq!(c.borrow().len(), 1));
+        INLINE_RUNS_CACHE.with(|c| assert_eq!(c.borrow().len(), 1));
+        clear_caches();
     }
 }

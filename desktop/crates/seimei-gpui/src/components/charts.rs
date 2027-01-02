@@ -12,8 +12,8 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, FocusHandle, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage, SharedString, Stateful, Styled, Svg, Window, div,
-    hsla_to_rgba, img, px, swap_rgba_pa_to_bgra,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, Pixels, RenderImage, SharedString, Stateful, Styled, Svg,
+    Window, canvas, div, hsla_to_rgba, img, px, swap_rgba_pa_to_bgra,
 };
 use image::{Frame, RgbaImage};
 use seimei_client::chart::{
@@ -66,7 +66,7 @@ type ChartSpecCache = HashMap<(u64, usize), Result<Arc<ChartSpec>, String>>;
 
 static CHART_SPEC_CACHE: OnceLock<Mutex<ChartSpecCache>> = OnceLock::new();
 static SVG_CACHE: OnceLock<Mutex<SvgLruCache>> = OnceLock::new();
-static PLOT_CACHE: OnceLock<Mutex<HashMap<u64, CachedPlot>>> = OnceLock::new();
+static PLOT_CACHE: OnceLock<Mutex<PlotLruCache>> = OnceLock::new();
 static FLASH_STATES: OnceLock<Mutex<HashMap<String, ToolFlash>>> = OnceLock::new();
 static CHART_UI_STATE: OnceLock<Mutex<HashMap<String, ChartUiState>>> = OnceLock::new();
 static RICH_TABLE_OVERLAY: OnceLock<Mutex<Option<(u64, RichTableData)>>> = OnceLock::new();
@@ -78,6 +78,40 @@ struct CachedPlot {
     h: f32,
     plot_h: f64,
     hit: Arc<ChartHitModel>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct PlotLruCache {
+    clock: u64,
+    entries: HashMap<u64, CachedPlot>,
+}
+
+impl PlotLruCache {
+    fn get(&mut self, key: u64) -> Option<CachedPlot> {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let entry = self.entries.get_mut(&key)?;
+        entry.stamp = stamp;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: u64, mut val: CachedPlot, cap: usize) -> Vec<Arc<RenderImage>> {
+        self.clock = self.clock.wrapping_add(1);
+        val.stamp = self.clock;
+        let mut evicted = Vec::new();
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= cap.max(1)
+            && let Some(oldest_key) = self.entries.iter().min_by_key(|(_, p)| p.stamp).map(|(k, _)| *k)
+            && let Some(old) = self.entries.remove(&oldest_key)
+        {
+            evicted.push(old.image);
+        }
+        if let Some(prev) = self.entries.insert(key, val) {
+            evicted.push(prev.image);
+        }
+        evicted
+    }
 }
 
 #[derive(Clone)]
@@ -131,7 +165,7 @@ pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
     if let Some(cache) = PLOT_CACHE.get()
         && let Ok(mut g) = cache.lock()
     {
-        for (_, plot) in std::mem::take(&mut *g) {
+        for (_, plot) in std::mem::take(&mut g.entries) {
             images.push(plot.image);
         }
     }
@@ -500,7 +534,17 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f3
     {
         return Some((hit.image, hit.width, hit.height));
     }
+    let (image, width, height) = rasterize_svg_uncached(svg, scale)?;
+    if let Ok(mut guard) = cache.lock()
+        && let Some(evicted) = guard.insert(key, CachedImage { image: image.clone(), width, height }, SVG_CACHE_CAP)
+    {
+        crate::memory::queue_drop_render_image(evicted);
+    }
+    Some((image, width, height))
+}
 
+/// Rasterizes an SVG without inserting into the shared SVG LRU cache; callers own the returned image cache.
+pub(crate) fn rasterize_svg_uncached(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f32)> {
     let opts =
         usvg::Options { fontdb: font_db(), font_family: "Google Sans Flex".to_string(), ..usvg::Options::default() };
     let tree = usvg::Tree::from_str(svg, &opts).ok()?;
@@ -520,16 +564,6 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f3
     }
     let buf = RgbaImage::from_raw(w_px, h_px, bytes)?;
     let image = Arc::new(RenderImage::new(vec![Frame::new(buf)]));
-
-    if let Ok(mut guard) = cache.lock()
-        && let Some(evicted) = guard.insert(
-            key,
-            CachedImage { image: image.clone(), width: size.width(), height: size.height() },
-            SVG_CACHE_CAP,
-        )
-    {
-        crate::memory::queue_drop_render_image(evicted);
-    }
     Some((image, size.width(), size.height()))
 }
 
@@ -871,6 +905,54 @@ impl ChartHitModel {
 
     fn is_vertical_nav(&self) -> bool {
         matches!(self, ChartHitModel::Hbar { .. } | ChartHitModel::Range { .. })
+    }
+
+    /// Returns the `(x, y, width, height)` hover highlight rectangle in plot coordinates.
+    fn overlay_highlight(&self, at: usize, plot_w: f64) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            ChartHitModel::Line { left, plot_w: pw, n, x_coords, .. } => {
+                if at >= *n || *n == 0 {
+                    return None;
+                }
+                let cx = x_coords.get(at).copied().unwrap_or(*left + *pw / 2.0);
+                Some((cx - 0.5, TOP, 1.0, PLOT_H))
+            }
+            ChartHitModel::Bar { left, band, n, .. } => {
+                if at >= *n || *n == 0 {
+                    return None;
+                }
+                Some((*left + at as f64 * *band, TOP, *band, PLOT_H))
+            }
+            ChartHitModel::Hbar { ref_top, row_h, left, n, .. } => {
+                if at >= *n || *n == 0 {
+                    return None;
+                }
+                Some((*left, *ref_top + at as f64 * *row_h, (plot_w - *left).max(0.0), *row_h))
+            }
+            ChartHitModel::Scatter { pts, .. } => {
+                let p = pts.get(at)?;
+                Some((p.x_px - 6.0, p.y_px - 6.0, 12.0, 12.0))
+            }
+            ChartHitModel::Range { row_h, left, rows, .. } => {
+                if at >= rows.len() {
+                    return None;
+                }
+                Some((*left, at as f64 * *row_h, (plot_w - *left).max(0.0), *row_h))
+            }
+            ChartHitModel::Timeline { events, .. } => {
+                let e = events.get(at)?;
+                Some((e.room.0, e.row_y - TRACK / 2.0, (e.room.1 - e.room.0).max(4.0), TRACK))
+            }
+            ChartHitModel::Calendar { start_ms, pitch, cell, days, .. } => {
+                let d = days.get(at)?;
+                let k = (d.ms - *start_ms).div_euclid(DAY_MS);
+                Some((CAL_LEFT + (k / 7) as f64 * *pitch, CAL_TOP + (k % 7) as f64 * *pitch, *cell, *cell))
+            }
+            ChartHitModel::Treemap { tiles, .. } => {
+                let tile = tiles.iter().find(|t| t.index == at)?;
+                Some((tile.x, tile.y, tile.w, tile.h))
+            }
+        }
     }
 
     fn pick(&self, px_x: f64, px_y: f64) -> Option<usize> {
@@ -1592,32 +1674,30 @@ fn render_chart_card(
             let mut pk = std::collections::hash_map::DefaultHasher::new();
             src.hash(&mut pk);
             (plot_w.round() as u32).hash(&mut pk);
-            active_idx.hash(&mut pk);
             t.is_dark.hash(&mut pk);
             t.primary.hue.into_inner().to_bits().hash(&mut pk);
             t.surface.lightness.to_bits().hash(&mut pk);
             let plot_key = pk.finish();
 
             let cached = PLOT_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
+                .get_or_init(|| Mutex::new(PlotLruCache::default()))
                 .lock()
                 .ok()
-                .and_then(|g| g.get(&plot_key).cloned());
+                .and_then(|mut g| g.get(plot_key));
             let built = cached.or_else(|| {
-                let (svg, plot_h, hit_model) = build_plot_svg_with_hit(spec, plot_w, active_idx, t.surface, t);
-                let (image, w, h) = rasterize_svg(&svg, 2.0)?;
-                let entry = CachedPlot { image, w, h, plot_h, hit: Arc::new(hit_model) };
-                if let Ok(mut g) = PLOT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-                    if g.len() >= PLOT_CACHE_CAP {
-                        let evicted: Vec<Arc<RenderImage>> = g.drain().map(|(_, p)| p.image).collect();
+                let (svg, plot_h, hit_model) = build_plot_svg_with_hit(spec, plot_w, None, t.surface, t);
+                let (image, w, h) = rasterize_svg_uncached(&svg, 2.0)?;
+                let entry = CachedPlot { image, w, h, plot_h, hit: Arc::new(hit_model), stamp: 0 };
+                if let Ok(mut g) = PLOT_CACHE.get_or_init(|| Mutex::new(PlotLruCache::default())).lock() {
+                    let evicted = g.insert(plot_key, entry.clone(), PLOT_CACHE_CAP);
+                    if !evicted.is_empty() {
                         crate::memory::queue_drop_render_images(evicted);
                     }
-                    g.insert(plot_key, entry.clone());
                 }
                 Some(entry)
             });
 
-            if let Some(CachedPlot { image: render_img, w, h, plot_h, hit: hit_model }) = built {
+            if let Some(CachedPlot { image: render_img, w, h, plot_h, hit: hit_model, stamp: _ }) = built {
                 let focus = ui_state.focus.unwrap_or_else(|| {
                     let fh = cx.focus_handle();
                     update_chart_ui(key, |st| {
@@ -1629,6 +1709,34 @@ fn render_chart_card(
                 let mut plot_box = div().relative().child(img(render_img).w(px(w)).h(px(h)));
                 if !in_modal {
                     plot_box = plot_box.w_full();
+                }
+                if let Some(at) = active_idx
+                    && let Some((rx, ry, rw, rh)) = hit_model.overlay_highlight(at, plot_w)
+                {
+                    let thin = rw <= 1.5 || rh <= 1.5;
+                    let fill = if thin { t.text_3.with_alpha(0.7) } else { t.primary.with_alpha(0.16) };
+                    let radius = if thin { 0.0 } else { 4.0 };
+                    plot_box = plot_box.child(
+                        div().absolute().top(px(0.0)).left(px(0.0)).w(px(w)).h(px(h)).child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    if rw <= 0.0 || rh <= 0.0 {
+                                        return;
+                                    }
+                                    let origin =
+                                        gpui::point(bounds.origin.x + px(rx as f32), bounds.origin.y + px(ry as f32));
+                                    let size = gpui::size(px(rw as f32), px(rh as f32));
+                                    window.paint_quad(
+                                        PaintQuad::new(Bounds::new(origin, size))
+                                            .background(fill)
+                                            .corner_radii(px(radius)),
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        ),
+                    );
                 }
                 if let Some(at) = active_idx
                     && let Some(tip) = hit_model.build_tooltip(at, plot_w, plot_h, t)
@@ -1956,6 +2064,7 @@ pub fn render_table_overlay(
                 FontWeight::SEMIBOLD,
                 t.text_2,
                 t,
+                false,
                 cx,
             )
             .whitespace_nowrap()
@@ -1986,6 +2095,7 @@ pub fn render_table_overlay(
                     FontWeight::NORMAL,
                     t.text,
                     t,
+                    false,
                     cx,
                 )
             } else {
@@ -4069,6 +4179,33 @@ mod tests {
     }
 
     #[test]
+    fn plot_lru_cache_evicts_oldest_without_draining_all_entries() {
+        let t = SeimeiTheme::default();
+        let spec = parse_chart(r#"{"type":"line","x":["A","B"],"series":[{"name":"s","data":[1,2]}]}"#).unwrap();
+        let (_svg, plot_h, hit) = build_plot_svg_with_hit(&spec, 400.0, None, t.surface, &t);
+        let make = |stamp: u64| CachedPlot {
+            image: Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(1, 1))])),
+            w: 1.0,
+            h: 1.0,
+            plot_h,
+            hit: Arc::new(hit.clone()),
+            stamp,
+        };
+        let mut cache = PlotLruCache::default();
+        for key in 1..=3 {
+            assert!(cache.insert(key, make(key), 3).is_empty());
+        }
+        assert!(cache.get(1).is_some());
+        let evicted = cache.insert(4, make(4), 3);
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+        assert!(cache.get(4).is_some());
+        assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[test]
     fn hit_testing_and_tooltips_cover_all_svg_chart_types() {
         let t = SeimeiTheme::default();
         let specs = [
@@ -4088,6 +4225,7 @@ mod tests {
             assert!(hit.datum_count() >= 2, "datum count for {src}");
             let tip = hit.build_tooltip(0, 520.0, h, &t).expect("tooltip");
             assert!(!tip.rows.is_empty(), "tooltip rows for {src}");
+            assert!(hit.overlay_highlight(0, 520.0).is_some(), "hover overlay for {src}");
         }
     }
 

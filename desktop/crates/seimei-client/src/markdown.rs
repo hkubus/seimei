@@ -19,7 +19,7 @@ pub enum Block {
     Paragraph(Vec<Inline>),
     CodeBlock { lang: String, code: String },
     Chart { src: String, pending: bool },
-    DisplayMath(String),
+    DisplayMath { tex: String, pending: bool },
     Blockquote(Vec<Block>),
     List { ordered: bool, start: usize, items: Vec<Vec<Block>> },
     Table { headers: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
@@ -89,7 +89,8 @@ fn parse_lines(lines: &[&str], live: bool) -> Vec<Block> {
             } else if lang_low == "math" {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    out.push(Block::DisplayMath(trimmed.to_string()));
+                    let pending = !closed && live && at_end(i);
+                    out.push(Block::DisplayMath { tex: trimmed.to_string(), pending });
                 }
             } else {
                 out.push(Block::CodeBlock { lang: lang.to_string(), code: text });
@@ -98,8 +99,8 @@ fn parse_lines(lines: &[&str], live: bool) -> Vec<Block> {
         }
 
         // Display math block ($$ or \[ starting the line).
-        if let Some((tex, end_idx)) = parse_display_math(lines, i, live) {
-            out.push(Block::DisplayMath(tex));
+        if let Some((tex, end_idx, pending)) = parse_display_math(lines, i, live) {
+            out.push(Block::DisplayMath { tex, pending });
             i = end_idx + 1;
             continue;
         }
@@ -351,7 +352,7 @@ fn parse_list(lines: &[&str], mut i: usize, live: bool) -> (Block, usize) {
     (Block::List { ordered, start, items }, i)
 }
 
-fn parse_display_math(lines: &[&str], i: usize, live: bool) -> Option<(String, usize)> {
+fn parse_display_math(lines: &[&str], i: usize, live: bool) -> Option<(String, usize, bool)> {
     let t = lines[i].trim_start();
     let (close, first_rest) = if let Some(r) = t.strip_prefix("$$") {
         ("$$", r)
@@ -373,13 +374,13 @@ fn parse_display_math(lines: &[&str], i: usize, live: bool) -> Option<(String, u
             if !head.is_empty() {
                 body.push(head);
             }
-            return if body.is_empty() { None } else { Some((body.join("\n"), i + offset)) };
+            return if body.is_empty() { None } else { Some((body.join("\n"), i + offset, false)) };
         }
         if !text.trim().is_empty() {
             body.push(text.trim());
         }
     }
-    if live && !body.is_empty() { Some((body.join("\n"), lines.len() - 1)) } else { None }
+    if live && !body.is_empty() { Some((body.join("\n"), lines.len() - 1, true)) } else { None }
 }
 
 /// Parses inline markdown elements: code, file/web links, inline math, bold, italic, strikethrough.
@@ -841,6 +842,27 @@ mod tests {
         assert!(matches!(blocks[0], Block::Heading { level: 3, .. }));
         assert!(matches!(blocks[2], Block::Table { .. }));
         assert!(matches!(blocks[3], Block::CodeBlock { ref lang, .. } if lang == "rust"));
+    }
+
+    #[test]
+    fn unclosed_display_math_marks_pending_only_when_live() {
+        let cases = [("$$\na + b", "$$"), ("\\[\na + b", "\\]"), ("```math\na + b", "```")];
+        for (src, close) in cases {
+            let live = parse_markdown(src, true);
+            assert!(
+                matches!(live.as_slice(), [Block::DisplayMath { pending: true, .. }]),
+                "expected pending display math for {src:?}, got {live:?}"
+            );
+            let closed = parse_markdown(&format!("{src}\n{close}"), true);
+            assert!(
+                matches!(closed.first(), Some(Block::DisplayMath { pending: false, .. })),
+                "expected closed display math for {src:?}, got {closed:?}"
+            );
+        }
+        assert!(
+            !matches!(parse_markdown("$$\na + b", false).first(), Some(Block::DisplayMath { .. })),
+            "static parse must not emit unclosed display math"
+        );
     }
 
     #[test]

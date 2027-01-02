@@ -33,6 +33,24 @@ use crate::views::{
 
 const UPLOAD_KEEP_SECS: f64 = 30.0 * 86_400.0;
 const LOCAL_FILE_LINE_HEIGHT: f32 = 19.0;
+const LOCAL_FILE_VIEWPORT_H: f32 = 480.0;
+const LOCAL_FILE_OVERSCAN_LINES: usize = 16;
+
+/// Returns the rendered `[first, last)` line window for a uniform-height file preview.
+fn local_file_window(total_lines: usize, scroll_y: f32, viewport_h: f32) -> (usize, usize) {
+    if total_lines == 0 {
+        return (0, 0);
+    }
+    if total_lines <= 64 {
+        return (0, total_lines);
+    }
+    let vp = if viewport_h > 1.0 { viewport_h.min(LOCAL_FILE_VIEWPORT_H) } else { LOCAL_FILE_VIEWPORT_H };
+    let first_line = (scroll_y.max(0.0) / LOCAL_FILE_LINE_HEIGHT).floor() as usize;
+    let visible = (vp / LOCAL_FILE_LINE_HEIGHT).ceil() as usize + 2;
+    let first = first_line.saturating_sub(LOCAL_FILE_OVERSCAN_LINES);
+    let last = (first + visible + LOCAL_FILE_OVERSCAN_LINES * 2).min(total_lines);
+    (first, last)
+}
 
 static ARTIFACT_SOURCE_TOGGLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -1661,7 +1679,18 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                 .child("(Empty file)"),
                         );
                     } else {
-                        for (idx, line) in info.lines.iter().enumerate() {
+                        let scroll_y = f32::from(-scroll_handle.offset().y).max(0.0);
+                        let vp_h = {
+                            let h = f32::from(scroll_handle.bounds().size.height);
+                            if h > 1.0 { h.min(LOCAL_FILE_VIEWPORT_H) } else { LOCAL_FILE_VIEWPORT_H }
+                        };
+                        let (first, last) = local_file_window(info.lines.len(), scroll_y, vp_h);
+                        let top_pad = first as f32 * LOCAL_FILE_LINE_HEIGHT;
+                        let bot_pad = (info.lines.len().saturating_sub(last) as f32) * LOCAL_FILE_LINE_HEIGHT;
+                        if top_pad > 0.0 {
+                            lines_box = lines_box.child(div().h(px(top_pad)).flex_none());
+                        }
+                        for (idx, line) in info.lines.iter().enumerate().take(last).skip(first) {
                             let ln = idx + 1;
                             let hl = *start > 0 && ln >= *start && ln <= (*end).max(*start);
                             lines_box = lines_box.child(
@@ -1681,6 +1710,9 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                             .child(if line.is_empty() { " ".to_string() } else { line.clone() }),
                                     ),
                             );
+                        }
+                        if bot_pad > 0.0 {
+                            lines_box = lines_box.child(div().h(px(bot_pad)).flex_none());
                         }
                     }
                     div()
@@ -1951,5 +1983,17 @@ mod tests {
         assert_eq!(format_pair_countdown(1000.0 + 5.0, 1000.0).as_deref(), Some("Single-use, expires in 0:05"));
         assert_eq!(format_pair_countdown(1000.0, 1000.0), None);
         assert_eq!(format_pair_countdown(990.0, 1000.0), None);
+    }
+
+    #[test]
+    fn local_file_window_bounds_large_previews_and_keeps_small_files_whole() {
+        assert_eq!(local_file_window(0, 0.0, 480.0), (0, 0));
+        assert_eq!(local_file_window(40, 5000.0, 480.0), (0, 40));
+        let (first, last) = local_file_window(10_000, 19_000.0, 480.0);
+        assert!(first > 0 && first < last && last <= 10_000);
+        assert!(last - first <= 80, "window should stay bounded, got {} lines", last - first);
+        let (top_first, top_last) = local_file_window(10_000, 0.0, 480.0);
+        assert_eq!(top_first, 0);
+        assert!(top_last < 100, "top window should stay bounded");
     }
 }
