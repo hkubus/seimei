@@ -10,8 +10,8 @@ import FoundationNetworking
 /// A server that answers from the test's table, by path, and keeps what each request sent.
 /// A path not in the table fails as an unreachable host.
 final class Stub: URLProtocol {
-    static var answers: [String: (Int, String)] = [:]
-    static var sent: [(request: URLRequest, body: Data)] = []
+    nonisolated(unsafe) static var answers: [String: (Int, String)] = [:]
+    nonisolated(unsafe) static var sent: [(request: URLRequest, body: Data)] = []
 
     static func session(_ answers: [String: (Int, String)]) -> URLSession {
         Stub.answers = answers

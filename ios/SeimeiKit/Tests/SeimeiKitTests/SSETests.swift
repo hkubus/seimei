@@ -67,6 +67,38 @@ final class SSETests: XCTestCase {
         XCTAssertEqual(tail.finish(), [.data(Data("{\"id\":3}".utf8))])
     }
 
+    func testSSEFramerFramesResetEventWithIdZero() throws {
+        var framer = SSEFramer()
+        let raw = "id: 0\ndata: {\"type\":\"reset\"}\n\nid: 1\ndata: {\"id\":1,\"type\":\"user\",\"text\":\"hi\"}\n\n"
+        let frames = framer.append(Data(raw.utf8)) + framer.finish()
+        XCTAssertEqual(frames.count, 2)
+        guard case .data(let resetData) = frames[0] else {
+            return XCTFail("Expected reset data frame")
+        }
+        let resetObj = try JSONSerialization.jsonObject(with: resetData) as? [String: Any]
+        XCTAssertEqual(resetObj?["type"] as? String, "reset")
+        guard case .data(let evData) = frames[1] else {
+            return XCTFail("Expected event data frame")
+        }
+        let evObj = try JSONSerialization.jsonObject(with: evData) as? [String: Any]
+        XCTAssertEqual((evObj?["id"] as? NSNumber)?.int64Value, 1)
+    }
+
+    func testSSEFramerShrinksOvergrownBufferAfterLargeFrame() {
+        var framer = SSEFramer()
+        let hugeText = String(repeating: "a", count: 120_000)
+        let hugeLine = Data("data: {\"type\":\"assistant\",\"text\":\"\(hugeText)\"}\n".utf8)
+        let frames = framer.append(hugeLine)
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertLessThanOrEqual(framer.bufferCapacity, SSEFramer.maxRetainedBufferCapacity)
+
+        // Normal lines below the cap still retain capacity across frames.
+        let smallLine = Data("data: {\"type\":\"assistant\",\"text\":\"ok\"}\n".utf8)
+        _ = framer.append(smallLine)
+        XCTAssertGreaterThan(framer.bufferCapacity, 0)
+        XCTAssertLessThanOrEqual(framer.bufferCapacity, SSEFramer.maxRetainedBufferCapacity)
+    }
+
     // MARK: - SSEChunkReader
 
     private func makeMockSession() -> URLSession {
@@ -124,8 +156,9 @@ final class SSETests: XCTestCase {
             // Never respond: open stays suspended until cancellation.
         }
         let reader = SSEChunkReader(session: makeMockSession())
+        let immediateReq = streamRequest("immediate-cancel")
         let immediate = Task {
-            try await reader.open(streamRequest("immediate-cancel"))
+            try await reader.open(immediateReq)
         }
         immediate.cancel()
         do {
@@ -137,8 +170,9 @@ final class SSETests: XCTestCase {
             XCTFail("Expected CancellationError, got \(error)")
         }
 
+        let waitingReq = streamRequest("waiting-cancel")
         let waiting = Task {
-            try await reader.open(streamRequest("waiting-cancel"))
+            try await reader.open(waitingReq)
         }
         try? await Task.sleep(nanoseconds: 50_000_000)
         waiting.cancel()
@@ -174,15 +208,15 @@ final class SSETests: XCTestCase {
 
 private final class MockURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var handler: ((URLProtocol) -> Void)?
+    private nonisolated(unsafe) static var handler: (@Sendable (URLProtocol) -> Void)?
 
-    static func setHandler(_ handler: @escaping (URLProtocol) -> Void) {
+    static func setHandler(_ handler: @escaping @Sendable (URLProtocol) -> Void) {
         lock.lock()
         self.handler = handler
         lock.unlock()
     }
 
-    private static func currentHandler() -> ((URLProtocol) -> Void)? {
+    private static func currentHandler() -> (@Sendable (URLProtocol) -> Void)? {
         lock.lock()
         defer { lock.unlock() }
         return handler

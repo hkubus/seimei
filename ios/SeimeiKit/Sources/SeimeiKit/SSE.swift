@@ -16,10 +16,18 @@ public enum SSEFrame: Equatable, Sendable {
 public struct SSEFramer: Sendable {
     private static let dataPrefix: [UInt8] = Array("data:".utf8)
     private static let pingPayload: [UInt8] = Array(#"{"type":"ping"}"#.utf8)
+    /// Buffers larger than this are released after a frame completes so one large snapshot does not pin peak memory.
+    static let maxRetainedBufferCapacity = 65_536
 
     private var buffer: [UInt8] = []
 
     public init() {}
+
+    var bufferCapacity: Int { buffer.capacity }
+
+    private mutating func resetBuffer() {
+        buffer.removeAll(keepingCapacity: buffer.capacity <= Self.maxRetainedBufferCapacity)
+    }
 
     /// Appends raw bytes and returns every completed line's frame in order.
     public mutating func append(_ chunk: Data) -> [SSEFrame] {
@@ -34,7 +42,7 @@ public struct SSEFramer: Sendable {
                     if let frame = Self.frame(from: buffer, end: end) {
                         frames.append(frame)
                     }
-                    buffer.removeAll(keepingCapacity: true)
+                    resetBuffer()
                     lineStart = i + 1
                 }
             }
@@ -53,7 +61,7 @@ public struct SSEFramer: Sendable {
                 if let frame = Self.frame(from: buffer, end: buffer.count) {
                     frames.append(frame)
                 }
-                buffer.removeAll(keepingCapacity: true)
+                resetBuffer()
             } else {
                 buffer.append(byte)
             }
@@ -66,7 +74,7 @@ public struct SSEFramer: Sendable {
         guard !buffer.isEmpty else { return [] }
         let end = buffer.count
         let frame = Self.frame(from: buffer, end: end)
-        buffer.removeAll(keepingCapacity: true)
+        resetBuffer()
         return frame.map { [$0] } ?? []
     }
 
