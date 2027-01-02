@@ -3,29 +3,11 @@ import SeimeiKit
 import SwiftUI
 import UIKit
 
-private final class MarkdownBlocksBox: NSObject {
-    let blocks: [MarkdownBlock]
-    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
-}
-
 private enum MarkdownBlockCache {
-    static let cache: NSCache<NSString, MarkdownBlocksBox> = {
-        let c = NSCache<NSString, MarkdownBlocksBox>()
-        c.countLimit = 256
-        return c
-    }()
+    static let store = MarkdownBlockStore()
 
-    static func blocks(for text: String, live: Bool) -> [MarkdownBlock] {
-        if live {
-            return MarkdownParser.parse(text, live: true)
-        }
-        let key = text as NSString
-        if let hit = cache.object(forKey: key) {
-            return hit.blocks
-        }
-        let parsed = MarkdownParser.parse(text, live: false)
-        cache.setObject(MarkdownBlocksBox(parsed), forKey: key)
-        return parsed
+    static func blocks(for text: String, live: Bool, key: String) -> [MarkdownBlock] {
+        store.blocks(for: text, live: live, key: key)
     }
 }
 
@@ -33,20 +15,19 @@ private enum MarkdownBlockCache {
 struct MarkdownView: View, Equatable {
     let text: String
     var live: Bool = false
+    var streamKey: String = "live"
     @Environment(\.tokens) private var t
 
     static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
-        lhs.text == rhs.text && lhs.live == rhs.live
-    }
-
-    private var blocks: [MarkdownBlock] {
-        MarkdownBlockCache.blocks(for: text, live: live)
+        lhs.text == rhs.text && lhs.live == rhs.live && lhs.streamKey == rhs.streamKey
     }
 
     var body: some View {
+        let blocks = MarkdownBlockCache.blocks(for: text, live: live, key: streamKey)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 MarkdownBlockView(block: block)
+                    .equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -54,9 +35,13 @@ struct MarkdownView: View, Equatable {
     }
 }
 
-private struct MarkdownBlockView: View {
+private struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
     @Environment(\.tokens) private var t
+
+    static func == (lhs: MarkdownBlockView, rhs: MarkdownBlockView) -> Bool {
+        lhs.block == rhs.block
+    }
 
     var body: some View {
         switch block {
@@ -175,25 +160,57 @@ private struct MarkdownBlockView: View {
     }
 }
 
-private func markdownInlineText(_ raw: String, tokens t: Tokens) -> Text {
-    let prepared = MarkdownParser.replaceInlineMath(raw)
-    if var attr = try? AttributedString(
-        markdown: prepared,
-        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    ) {
-        for run in attr.runs {
-            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                attr[run.range].foregroundColor = t.primary
-                attr[run.range].backgroundColor = t.containerHigh
-                attr[run.range].font = .footnote.monospaced()
-            } else if run.link != nil {
-                attr[run.range].foregroundColor = t.primary
-                attr[run.range].underlineStyle = .single
-            }
-        }
-        return Text(attr)
+private final class InlineTextBox: NSObject {
+    let tokens: Tokens
+    let text: Text
+
+    init(tokens: Tokens, text: Text) {
+        self.tokens = tokens
+        self.text = text
     }
-    return Text(prepared)
+}
+
+private enum InlineTextCache {
+    static let cache: NSCache<NSString, InlineTextBox> = {
+        let c = NSCache<NSString, InlineTextBox>()
+        c.countLimit = 512
+        return c
+    }()
+
+    static func text(for raw: String, tokens t: Tokens) -> Text {
+        let key = raw as NSString
+        if let hit = cache.object(forKey: key), hit.tokens == t {
+            return hit.text
+        }
+        let rendered = buildInlineText(raw, tokens: t)
+        cache.setObject(InlineTextBox(tokens: t, text: rendered), forKey: key)
+        return rendered
+    }
+
+    private static func buildInlineText(_ raw: String, tokens t: Tokens) -> Text {
+        let prepared = MarkdownParser.replaceInlineMath(raw)
+        if var attr = try? AttributedString(
+            markdown: prepared,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            for run in attr.runs {
+                if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                    attr[run.range].foregroundColor = t.primary
+                    attr[run.range].backgroundColor = t.containerHigh
+                    attr[run.range].font = .footnote.monospaced()
+                } else if run.link != nil {
+                    attr[run.range].foregroundColor = t.primary
+                    attr[run.range].underlineStyle = .single
+                }
+            }
+            return Text(attr)
+        }
+        return Text(prepared)
+    }
+}
+
+private func markdownInlineText(_ raw: String, tokens t: Tokens) -> Text {
+    InlineTextCache.text(for: raw, tokens: t)
 }
 
 private struct CodeBlockView: View {

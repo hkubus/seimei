@@ -230,13 +230,13 @@ public enum MarkdownBlock: Equatable, Sendable {
 public enum MarkdownParser {
     public static func parse(_ input: String, live: Bool = false) -> [MarkdownBlock] {
         let normalized = input.contains("\r") ? input.replacingOccurrences(of: "\r\n", with: "\n") : input
-        let lines = normalized.components(separatedBy: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
         var blocks: [MarkdownBlock] = []
         var i = 0
 
         while i < lines.count {
             let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = trimWhitespace(line)
             if trimmed.isEmpty {
                 i += 1
                 continue
@@ -244,18 +244,18 @@ public enum MarkdownParser {
 
             // Fenced code / chart block
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                let fence = String(trimmed.prefix(3))
-                let lang = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces).lowercased()
+                let fence = trimmed.prefix(3)
+                let lang = trimWhitespace(trimmed.dropFirst(3)).lowercased()
                 i += 1
                 var body: [String] = []
                 var closed = false
                 while i < lines.count {
-                    if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
+                    if trimWhitespace(lines[i]).hasPrefix(fence) {
                         closed = true
                         i += 1
                         break
                     }
-                    body.append(lines[i])
+                    body.append(String(lines[i]))
                     i += 1
                 }
                 let text = body.joined(separator: "\n")
@@ -277,12 +277,11 @@ public enum MarkdownParser {
 
             // Display math ($$ ... $$ or \[ ... \])
             if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[") {
-                let open = trimmed.hasPrefix("$$") ? "$$" : "\\["
-                let close = open == "$$" ? "$$" : "\\]"
+                let close = trimmed.hasPrefix("$$") ? "$$" : "\\]"
                 let after = String(trimmed.dropFirst(2))
                 if let endRange = after.range(of: close), !after.isEmpty {
-                    let expr = String(after[..<endRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-                    blocks.append(.math(text: prettifyTex(expr)))
+                    let expr = trimWhitespace(Substring(after[..<endRange.lowerBound]))
+                    blocks.append(.math(text: prettifyTex(String(expr))))
                     i += 1
                     continue
                 }
@@ -291,12 +290,12 @@ public enum MarkdownParser {
                 while i < lines.count {
                     let cur = lines[i]
                     if let r = cur.range(of: close) {
-                        let before = String(cur[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
-                        if !before.isEmpty { body.append(before) }
+                        let before = trimWhitespace(cur[..<r.lowerBound])
+                        if !before.isEmpty { body.append(String(before)) }
                         i += 1
                         break
                     }
-                    body.append(cur)
+                    body.append(String(cur))
                     i += 1
                 }
                 blocks.append(.math(text: prettifyTex(body.joined(separator: "\n"))))
@@ -304,10 +303,7 @@ public enum MarkdownParser {
             }
 
             // Horizontal rule
-            if trimmed.count >= 3 && (trimmed.allSatisfy({ $0 == "-" || $0 == " " })
-                || trimmed.allSatisfy({ $0 == "*" || $0 == " " })
-                || trimmed.allSatisfy({ $0 == "_" || $0 == " " }))
-                && trimmed.filter({ $0 != " " }).count >= 3 {
+            if trimmed.count >= 3 && isHorizontalRule(trimmed) {
                 blocks.append(.rule)
                 i += 1
                 continue
@@ -325,7 +321,7 @@ public enum MarkdownParser {
                 let headers = splitTableRow(line)
                 i += 2
                 var rows: [[String]] = []
-                while i < lines.count && lines[i].contains("|") && !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                while i < lines.count && lines[i].contains("|") && !trimWhitespace(lines[i]).isEmpty {
                     rows.append(splitTableRow(lines[i]))
                     i += 1
                 }
@@ -336,11 +332,11 @@ public enum MarkdownParser {
             // Blockquote
             if trimmed.hasPrefix(">") {
                 var quoteLines: [String] = []
-                while i < lines.count && lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(">") {
-                    var q = lines[i].trimmingCharacters(in: .whitespaces)
+                while i < lines.count && trimWhitespace(lines[i]).hasPrefix(">") {
+                    var q = trimWhitespace(lines[i])
                     q.removeFirst()
                     if q.hasPrefix(" ") { q.removeFirst() }
-                    quoteLines.append(q)
+                    quoteLines.append(String(q))
                     i += 1
                 }
                 blocks.append(.quote(text: quoteLines.joined(separator: "\n")))
@@ -360,18 +356,18 @@ public enum MarkdownParser {
             }
 
             // Paragraph
-            var para: [String] = [line]
+            var para: [String] = [String(line)]
             i += 1
             while i < lines.count {
                 let next = lines[i]
-                let nt = next.trimmingCharacters(in: .whitespaces)
+                let nt = trimWhitespace(next)
                 if nt.isEmpty || nt.hasPrefix("```") || nt.hasPrefix("~~~") || nt.hasPrefix("$$")
                     || nt.hasPrefix("\\[") || nt.hasPrefix(">") || parseHeading(nt) != nil
                     || parseListItem(next) != nil
                     || (next.contains("|") && i + 1 < lines.count && isTableSeparator(lines[i + 1])) {
                     break
                 }
-                para.append(next)
+                para.append(String(next))
                 i += 1
             }
             blocks.append(.paragraph(text: para.joined(separator: "\n")))
@@ -380,7 +376,44 @@ public enum MarkdownParser {
         return blocks
     }
 
-    private static func parseHeading(_ line: String) -> MarkdownBlock? {
+    private static func trimWhitespace(_ s: Substring) -> Substring {
+        var start = s.startIndex
+        var end = s.endIndex
+        while start < end && isWhitespace(s[start]) {
+            start = s.index(after: start)
+        }
+        while end > start {
+            let prev = s.index(before: end)
+            if isWhitespace(s[prev]) { end = prev } else { break }
+        }
+        return s[start..<end]
+    }
+
+    private static func isWhitespace(_ ch: Character) -> Bool {
+        if ch == " " || ch == "\t" { return true }
+        if ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first, scalar.value > 0x7F {
+            return CharacterSet.whitespaces.contains(scalar)
+        }
+        return false
+    }
+
+    private static func isHorizontalRule(_ trimmed: Substring) -> Bool {
+        var marker: Character = " "
+        var marks = 0
+        for ch in trimmed {
+            if ch == " " { continue }
+            if marker == " " {
+                if ch != "-" && ch != "*" && ch != "_" { return false }
+                marker = ch
+            } else if ch != marker {
+                return false
+            }
+            marks += 1
+        }
+        return marks >= 3
+    }
+
+    private static func parseHeading(_ line: Substring) -> MarkdownBlock? {
         var level = 0
         for ch in line {
             if ch == "#" { level += 1 } else { break }
@@ -388,11 +421,11 @@ public enum MarkdownParser {
         guard (1...6).contains(level) else { return nil }
         let rest = line.dropFirst(level)
         guard rest.hasPrefix(" ") else { return nil }
-        return .heading(level: level, text: String(rest.dropFirst()).trimmingCharacters(in: .whitespaces))
+        return .heading(level: level, text: String(trimWhitespace(rest.dropFirst())))
     }
 
-    private static func parseListItem(_ line: String) -> (Bool, String)? {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
+    private static func parseListItem(_ line: Substring) -> (Bool, String)? {
+        let trimmed = trimWhitespace(line)
         if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
             return (false, String(trimmed.dropFirst(2)))
         }
@@ -409,17 +442,20 @@ public enum MarkdownParser {
         return nil
     }
 
-    private static func isTableSeparator(_ line: String) -> Bool {
-        let t = line.trimmingCharacters(in: .whitespaces)
+    private static func isTableSeparator(_ line: Substring) -> Bool {
+        let t = trimWhitespace(line)
         guard t.contains("-") else { return false }
         return t.allSatisfy { "|-: ".contains($0) }
     }
 
-    private static func splitTableRow(_ line: String) -> [String] {
-        var t = line.trimmingCharacters(in: .whitespaces)
+    private static func splitTableRow(_ line: Substring) -> [String] {
+        var t = trimWhitespace(line)
         if t.hasPrefix("|") { t.removeFirst() }
         if t.hasSuffix("|") { t.removeLast() }
-        return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        if t.isEmpty { return [""] }
+        return t.split(separator: "|", omittingEmptySubsequences: false).map {
+            String(trimWhitespace($0))
+        }
     }
 
     private static let texReplacements: [(String, String)] = [
@@ -435,12 +471,27 @@ public enum MarkdownParser {
         ("\\sqrt", "\u{221A}"),
     ]
 
+    private static let texKeys: [(String, String)] = texReplacements.sorted { $0.0.count > $1.0.count }
+
     /// Replaces common LaTeX symbols with readable Unicode for native SwiftUI display.
     public static func prettifyTex(_ src: String) -> String {
         guard src.contains("\\") else { return src }
-        var out = src
-        for (k, v) in texReplacements {
-            out = out.replacingOccurrences(of: k, with: v)
+        var out = ""
+        out.reserveCapacity(src.utf8.count)
+        var idx = src.startIndex
+        while idx < src.endIndex {
+            if src[idx] == "\\" {
+                var matched = false
+                for (key, value) in texKeys where src[idx...].hasPrefix(key) {
+                    out += value
+                    idx = src.index(idx, offsetBy: key.count)
+                    matched = true
+                    break
+                }
+                if matched { continue }
+            }
+            out.append(src[idx])
+            idx = src.index(after: idx)
         }
         return out
     }
@@ -450,84 +501,146 @@ public enum MarkdownParser {
         pattern: #"(?<![\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$\d])\$(?!\d)"#
     )
 
+    final class InlineMathCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let cache = NSCache<NSString, NSString>()
+        private var computes = 0
+
+        init() {
+            cache.countLimit = 256
+            cache.totalCostLimit = 4 * 1024 * 1024
+        }
+
+        func get(_ key: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache.object(forKey: key as NSString) as String?
+        }
+
+        func set(_ key: String, _ value: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            cache.setObject(value as NSString, forKey: key as NSString, cost: key.utf8.count + value.utf8.count)
+        }
+
+        func noteCompute() {
+            lock.lock()
+            computes += 1
+            lock.unlock()
+        }
+
+        var computeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return computes
+        }
+
+        func resetCount() {
+            lock.lock()
+            computes = 0
+            lock.unlock()
+        }
+    }
+
+    static let inlineMathCache = InlineMathCache()
+
     /// Applies inline math substitution outside backtick code spans so shell variables like `$HOME` stay intact.
     public static func replaceInlineMath(_ src: String) -> String {
         guard src.contains("$") || src.contains("\\(") else { return src }
+        if let hit = inlineMathCache.get(src) { return hit }
+        inlineMathCache.noteCompute()
+        let result = replaceInlineMathUncached(src)
+        inlineMathCache.set(src, result)
+        return result
+    }
+
+    private static func replaceInlineMathUncached(_ src: String) -> String {
         guard src.contains("`") else { return replaceMathInPlainSegment(src) }
+
+        struct TickRun {
+            let start: String.Index
+            let end: String.Index
+            let count: Int
+            let ordinal: Int
+        }
+        var runs: [TickRun] = []
+        var byCount: [Int: [Int]] = [:]
+        var idx = src.startIndex
+        while idx < src.endIndex {
+            if src[idx] == "`" {
+                var end = src.index(after: idx)
+                var count = 1
+                while end < src.endIndex && src[end] == "`" {
+                    count += 1
+                    end = src.index(after: end)
+                }
+                let ordinal = byCount[count]?.count ?? 0
+                byCount[count, default: []].append(runs.count)
+                runs.append(TickRun(start: idx, end: end, count: count, ordinal: ordinal))
+                idx = end
+            } else {
+                idx = src.index(after: idx)
+            }
+        }
 
         var result = ""
         var segmentStart = src.startIndex
-        var idx = src.startIndex
-
-        while idx < src.endIndex {
-            if src[idx] == "`" {
-                var tickEnd = idx
-                var ticks = 0
-                while tickEnd < src.endIndex && src[tickEnd] == "`" {
-                    ticks += 1
-                    tickEnd = src.index(after: tickEnd)
-                }
-                if let closeRange = findClosingBackticks(in: src, from: tickEnd, count: ticks) {
-                    if segmentStart < idx {
-                        result += replaceMathInPlainSegment(String(src[segmentStart..<idx]))
-                    }
-                    result += String(src[idx..<closeRange.upperBound])
-                    idx = closeRange.upperBound
-                    segmentStart = idx
-                    continue
-                } else {
-                    idx = tickEnd
-                    continue
-                }
+        var r = 0
+        while r < runs.count {
+            let run = runs[r]
+            guard let group = byCount[run.count], run.ordinal + 1 < group.count else {
+                r += 1
+                continue
             }
-            idx = src.index(after: idx)
+            let closeIndex = group[run.ordinal + 1]
+            let close = runs[closeIndex]
+            if segmentStart < run.start {
+                result += replaceMathInPlainSegment(String(src[segmentStart..<run.start]))
+            }
+            result += String(src[run.start..<close.end])
+            segmentStart = close.end
+            r = closeIndex + 1
         }
-
         if segmentStart < src.endIndex {
             result += replaceMathInPlainSegment(String(src[segmentStart..<src.endIndex]))
         }
         return result
     }
 
-    private static func findClosingBackticks(in src: String, from start: String.Index, count: Int) -> Range<String.Index>? {
-        var idx = start
-        while idx < src.endIndex {
-            if src[idx] == "`" {
-                var end = idx
-                var n = 0
-                while end < src.endIndex && src[end] == "`" {
-                    n += 1
-                    end = src.index(after: end)
-                }
-                if n == count {
-                    return idx..<end
-                }
-                idx = end
-            } else {
-                idx = src.index(after: idx)
-            }
-        }
-        return nil
-    }
-
     private static func replaceMathInPlainSegment(_ src: String) -> String {
         guard src.contains("$") || src.contains("\\(") else { return src }
         var out = src
-        if let regex = parenMathRegex {
-            let ns = out as NSString
-            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() {
-                let inner = ns.substring(with: m.range(at: 1))
-                out = (out as NSString).replacingCharacters(in: m.range, with: prettifyTex(inner))
-            }
+        if out.contains("\\("), let regex = parenMathRegex {
+            out = replaceMatches(regex, in: out)
         }
-        if let regex = dollarMathRegex {
-            let ns = out as NSString
-            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() {
-                let inner = ns.substring(with: m.range(at: 1))
-                out = (out as NSString).replacingCharacters(in: m.range, with: prettifyTex(inner))
+        if out.contains("$"), let regex = dollarMathRegex {
+            out = replaceMatches(regex, in: out)
+        }
+        return out
+    }
+
+    private static func replaceMatches(_ regex: NSRegularExpression, in src: String) -> String {
+        let ns = src as NSString
+        let length = ns.length
+        guard length > 0 else { return src }
+        let matches = regex.matches(in: src, range: NSRange(location: 0, length: length))
+        guard !matches.isEmpty else { return src }
+        var out = ""
+        out.reserveCapacity(length)
+        var cursor = 0
+        for m in matches {
+            let range = m.range
+            let innerRange = m.range(at: 1)
+            guard range.location != NSNotFound, innerRange.location != NSNotFound else { continue }
+            if range.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
             }
+            let inner = ns.substring(with: innerRange)
+            out += prettifyTex(inner)
+            cursor = range.location + range.length
+        }
+        if cursor < length {
+            out += ns.substring(with: NSRange(location: cursor, length: length - cursor))
         }
         return out
     }
