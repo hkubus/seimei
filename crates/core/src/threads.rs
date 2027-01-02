@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ use crate::tasks::Board;
 use crate::tools::Tools;
 use crate::transcripts::brief;
 use crate::usage::{SessionMeta, Usage};
-use crate::util::{as_text, chars, hex, now, random_bytes, read_state, save_json};
+use crate::util::{JsonSaver, as_text, chars, hex, now, random_bytes, read_state, save_json};
 use crate::workers::{EFFORTS, MODELS, Pool, first_line, harness};
 
 /// Maximum live connected project threads kept warm at once; oldest idle threads park first.
@@ -153,6 +154,16 @@ pub struct UpdateThread {
     pub archived: Option<bool>,
 }
 
+/// Whether an event counts toward a thread's unread assistant badge (chat-lane assistant replies only).
+fn is_unread_event(ev: &Value) -> bool {
+    ev["type"] == "assistant" && ev.get("lane").and_then(Value::as_str) != Some("t")
+}
+
+struct UnreadState {
+    seen: i64,
+    ids: VecDeque<i64>,
+}
+
 /// One live project thread: its metadata, append-only event log, and `Dispatcher` runtime.
 pub struct ProjectThread {
     pub id: String,
@@ -161,11 +172,34 @@ pub struct ProjectThread {
     pub dispatcher: Arc<Dispatcher>,
     /// Pending cross-thread reply target (`Some(None)` = Main, `Some(Some(tid))` = another thread).
     reply_to: Mutex<Option<Option<String>>>,
+    unread_state: Arc<Mutex<UnreadState>>,
+    unread_count: Arc<AtomicUsize>,
+    /// Highest event timestamp observed in this thread's log (stored as f64 bits) for `/api/search` pre-filtering.
+    last_t: Arc<AtomicU64>,
 }
 
 impl ProjectThread {
     pub fn meta(&self) -> ThreadMeta {
         self.meta.lock().unwrap().clone()
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.unread_count.load(Ordering::Acquire)
+    }
+
+    pub fn last_t(&self) -> f64 {
+        f64::from_bits(self.last_t.load(Ordering::Relaxed))
+    }
+
+    fn mark_seen(&self, next: i64) {
+        let mut u = self.unread_state.lock().unwrap();
+        if next > u.seen {
+            u.seen = next;
+            while u.ids.front().is_some_and(|&eid| eid <= u.seen) {
+                u.ids.pop_front();
+            }
+            self.unread_count.store(u.ids.len(), Ordering::Release);
+        }
     }
 
     pub fn name(&self) -> String {
@@ -359,7 +393,7 @@ pub struct Parts {
 pub struct ThreadManager {
     me: Weak<ThreadManager>,
     state: PathBuf,
-    path: PathBuf,
+    saver: JsonSaver,
     main_events: Arc<EventLog>,
     defaults: ThreadDefaults,
     usage: Arc<Usage>,
@@ -396,7 +430,7 @@ impl ThreadManager {
         let mgr = Arc::new_cyclic(|me: &Weak<ThreadManager>| ThreadManager {
             me: me.clone(),
             state: parts.state.clone(),
-            path: path.clone(),
+            saver: JsonSaver::new(&path),
             main_events: parts.main_events.clone(),
             defaults: parts.defaults.clone(),
             usage: parts.usage.clone(),
@@ -502,10 +536,45 @@ impl ThreadManager {
         let log_path = self.state.join("threads").join(format!("{id}.jsonl"));
         let log = Arc::new(if meta.archived { EventLog::open_cold(&log_path)? } else { EventLog::open(&log_path)? });
 
-        // Mirror every persisted thread event onto Main's SSE bus as {"type": "w", "worker": tid, "ev": ev}.
+        let initial_unread: VecDeque<i64> = if meta.seen >= log.last_id() {
+            VecDeque::new()
+        } else {
+            log.after(meta.seen).into_iter().filter(|e| is_unread_event(e)).filter_map(|e| e["id"].as_i64()).collect()
+        };
+        let unread_count = Arc::new(AtomicUsize::new(initial_unread.len()));
+        let unread_state = Arc::new(Mutex::new(UnreadState { seen: meta.seen, ids: initial_unread }));
+        let initial_last_t = if !meta.archived {
+            log.before(None, 1).last().and_then(|e| e["t"].as_f64()).unwrap_or(0.0).max(meta.updated)
+        } else {
+            meta.updated
+        };
+        let last_t = Arc::new(AtomicU64::new(initial_last_t.to_bits()));
+
+        // Mirror every persisted thread event onto Main's SSE bus and maintain cached unread/last_t counters.
         let main_events = self.main_events.clone();
         let mirror_id = id.clone();
+        let unread_state_cb = unread_state.clone();
+        let unread_count_cb = unread_count.clone();
+        let last_t_cb = last_t.clone();
         log.set_on_add(move |ev| {
+            if let Some(t) = ev["t"].as_f64().filter(|t| t.is_finite() && *t > 0.0) {
+                let mut cur = last_t_cb.load(Ordering::Relaxed);
+                while t > f64::from_bits(cur) {
+                    match last_t_cb.compare_exchange_weak(cur, t.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            if is_unread_event(ev)
+                && let Some(eid) = ev["id"].as_i64()
+            {
+                let mut u = unread_state_cb.lock().unwrap();
+                if eid > u.seen && u.ids.back().copied() != Some(eid) {
+                    u.ids.push_back(eid);
+                    unread_count_cb.store(u.ids.len(), Ordering::Release);
+                }
+            }
             main_events.flash(json!({"type": "w", "worker": mirror_id, "ev": &**ev}));
         });
 
@@ -563,6 +632,9 @@ impl ThreadManager {
             log,
             dispatcher: dispatcher.clone(),
             reply_to: Mutex::new(None),
+            unread_state,
+            unread_count,
+            last_t,
         });
 
         // Scope post-compaction recall and board drift to this thread's project and owned workers.
@@ -617,7 +689,12 @@ impl ThreadManager {
     fn save(&self) {
         let _g = self.saving.lock().unwrap();
         let recs: Vec<ThreadMeta> = self.list.lock().unwrap().iter().map(|t| t.meta()).collect();
-        save_json(&self.path, &recs);
+        self.saver.save_owned(recs);
+    }
+
+    /// Writes any debounced threads.json save now.
+    pub fn flush_save(&self) {
+        self.saver.flush();
     }
 
     pub fn flash_listing(&self) {
@@ -673,15 +750,7 @@ impl ThreadManager {
     /// Serialized row for lists, bootstrap, and SSE `threads` updates.
     pub fn row(&self, t: &ProjectThread) -> Value {
         let m = t.meta();
-        let unread = if m.seen >= t.log.last_id() {
-            0
-        } else {
-            t.log
-                .after(m.seen)
-                .iter()
-                .filter(|e| e["type"] == "assistant" && e.get("lane").and_then(Value::as_str) != Some("t"))
-                .count()
-        };
+        let unread = t.unread_count();
         let (pending_cards, card) = self.approvals.pending_for(Some(&t.id));
         let busy = t.dispatcher.busy();
         let connected = t.dispatcher.connected();
@@ -1015,17 +1084,18 @@ impl ThreadManager {
     pub fn seen(&self, id: &str, last: i64) {
         let Some(t) = self.get(id) else { return };
         let cap = t.log.last_id();
-        let moved = {
+        let next = {
             let mut m = t.meta.lock().unwrap();
             let next = last.min(cap);
             if next > m.seen {
                 m.seen = next;
-                true
+                Some(next)
             } else {
-                false
+                None
             }
         };
-        if moved {
+        if let Some(next) = next {
+            t.mark_seen(next);
             self.save();
             self.flash_listing();
         }
@@ -1034,11 +1104,13 @@ impl ThreadManager {
     /// Marks activity timestamp when a user message lands on a thread.
     pub fn touch_activity(&self, id: &str) {
         let Some(t) = self.get(id) else { return };
-        {
+        let seen = {
             let mut m = t.meta.lock().unwrap();
             m.updated = now();
             m.seen = m.seen.max(t.log.last_id());
-        }
+            m.seen
+        };
+        t.mark_seen(seen);
         self.save();
         self.flash_listing();
     }
@@ -1337,6 +1409,133 @@ mod tests {
         let v = json!({"id": "abcd1234", "name": "API notes", "icon": "bot"});
         let (meta, _) = parse_or_migrate(&v, &dir, &defaults()).unwrap();
         assert_eq!(meta.icon.as_deref(), Some("bot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_unread_counter_matches_log_after_across_events_seen_and_restart() {
+        let dir = std::env::temp_dir().join(format!("seimei-thread-unread-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_mgr = |dir: &Path| {
+            let main_events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+            let usage = Arc::new(Usage::new(dir, None));
+            let approvals = Arc::new(Approvals::new(main_events.clone()));
+            let audit = Arc::new(Audit::new(dir));
+            let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), dir, &[]));
+            let push = Push::new(
+                main_events.clone(),
+                None,
+                crate::push::Fcm::new(dir.join("fcm.json")),
+                crate::push::WebPush::new(dir.join("vapid.pem"), "x"),
+                crate::push::Apns::new(dir.join("apns")),
+            );
+            let parts = crate::workers::Parts {
+                events: main_events.clone(),
+                board: board.clone(),
+                usage: usage.clone(),
+                approvals: approvals.clone(),
+                audit: audit.clone(),
+                terminal: String::new(),
+                plugins,
+            };
+            let pool = Pool::new(dir, "default", "test", parts).unwrap();
+            let watches =
+                Arc::new(crate::watches::Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {})));
+            let tools = Arc::new(Tools {
+                secrets: Arc::new(crate::secrets::Secrets::new(dir, main_events.clone(), approvals.clone())),
+                memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
+                line: Arc::new(crate::voice::Line::default()),
+                adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), dir),
+                watches,
+                pool: pool.clone(),
+                worker_events: Arc::new(crate::metrics::WorkerEvents::new(main_events.clone())),
+                events: main_events.clone(),
+                files: pool.files.clone(),
+                uploads: pool.uploads.clone(),
+                artifacts: pool.artifacts.clone(),
+                board: board.clone(),
+                usage: usage.clone(),
+                cost: Arc::new(crate::cost::Cost::new(&dir.join("projects"))),
+                push: push.clone(),
+                ask: false,
+            });
+            ThreadManager::open(Parts {
+                state: dir.to_path_buf(),
+                main_events,
+                defaults: defaults(),
+                usage,
+                approvals,
+                audit,
+                tools,
+                push,
+                board,
+                pool,
+            })
+            .unwrap()
+        };
+
+        let expected = |t: &ProjectThread| -> usize {
+            let m = t.meta();
+            if m.seen >= t.log.last_id() {
+                0
+            } else {
+                t.log.after(m.seen).iter().filter(|e| is_unread_event(e)).count()
+            }
+        };
+
+        let mgr = make_mgr(&dir);
+        let t = mgr.create(CreateThread { name: "Unread".into(), ..Default::default() }).unwrap();
+        assert_eq!(t.unread_count(), 0);
+        assert_eq!(mgr.row(&t)["unread"], json!(0));
+
+        let e1 = t.log.add(json!({"type": "user", "text": "hi"})).unwrap();
+        let e2 = t.log.add(json!({"type": "assistant", "text": "one"})).unwrap();
+        let _e3 = t.log.add(json!({"type": "assistant", "lane": "t", "text": "traj"})).unwrap();
+        let _e4 = t.log.add(json!({"type": "tool", "text": "ls"})).unwrap();
+        let e5 = t.log.add(json!({"type": "assistant", "lane": "c", "text": "two"})).unwrap();
+        let e6 = t.log.add(json!({"type": "assistant", "text": "three"})).unwrap();
+        assert_eq!(t.unread_count(), 3);
+        assert_eq!(t.unread_count(), expected(&t));
+        assert_eq!(mgr.row(&t)["unread"], json!(3));
+
+        // Partial seen past e1 leaves all 3 unread; past e2 leaves 2; past e5 leaves 1.
+        mgr.seen(&t.id, e1["id"].as_i64().unwrap());
+        assert_eq!(t.unread_count(), expected(&t));
+        assert_eq!(t.unread_count(), 3);
+
+        mgr.seen(&t.id, e2["id"].as_i64().unwrap());
+        assert_eq!(t.unread_count(), expected(&t));
+        assert_eq!(t.unread_count(), 2);
+
+        // Reload from disk preserves exact unread count from threads.json seen cursor + log.
+        mgr.flush_save();
+        let tid = t.id.clone();
+        drop(t);
+        drop(mgr);
+
+        let mgr2 = make_mgr(&dir);
+        let t2 = mgr2.get(&tid).unwrap();
+        assert_eq!(t2.unread_count(), 2);
+        assert_eq!(t2.unread_count(), expected(&t2));
+        assert_eq!(mgr2.row(&t2)["unread"], json!(2));
+
+        mgr2.seen(&tid, e5["id"].as_i64().unwrap());
+        assert_eq!(t2.unread_count(), 1);
+        assert_eq!(t2.unread_count(), expected(&t2));
+
+        // Full seen and touch_activity zero out unread.
+        mgr2.seen(&tid, e6["id"].as_i64().unwrap());
+        assert_eq!(t2.unread_count(), 0);
+        assert_eq!(t2.unread_count(), expected(&t2));
+
+        t2.log.add(json!({"type": "assistant", "text": "four"})).unwrap();
+        assert_eq!(t2.unread_count(), 1);
+        mgr2.touch_activity(&tid);
+        assert_eq!(t2.unread_count(), 0);
+        assert_eq!(t2.unread_count(), expected(&t2));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
