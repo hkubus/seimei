@@ -1,6 +1,7 @@
 package com.hisamiowo.seimei
 
 import android.net.NetworkCapabilities
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -13,6 +14,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Cache
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,6 +24,7 @@ import okio.BufferedSink
 import okio.buffer
 import okio.sink
 import okio.source
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** The transports a network runs on, for logs and stats, like "bluetooth" for a watch through its phone's proxy or "wifi". */
@@ -35,7 +38,7 @@ fun transport(c: NetworkCapabilities?): String {
 class HttpError(val code: Int, val body: String) : IOException("HTTP $code: ${body.take(200)}")
 
 /** The server's HTTP API. After login every call carries the bearer token. */
-class Api(server: String) {
+class Api(server: String, mediaCacheDir: File? = null) {
     val base = server.trimEnd('/') + "/"
 
     @Volatile
@@ -47,10 +50,19 @@ class Api(server: String) {
     private var cookie: String? = null
 
     // The server pings the stream every 15 s, so 40 s of silence means the link is dead.
+    // API and SSE stay uncached; immutable /api/files/* shares the pool with a dedicated disk cache.
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
+
+    private val mediaCache: Cache? = mediaCacheDir?.let {
+        runCatching { Cache(File(it, "seimei-media"), MEDIA_CACHE_BYTES) }.getOrNull()
+    }
+
+    private val mediaClient: OkHttpClient? = mediaCache?.let {
+        client.newBuilder().cache(it).build()
+    }
 
     private fun request(path: String) = Request.Builder().url(base + path).apply {
         token?.let { header("Authorization", "Bearer $it") }
@@ -58,39 +70,33 @@ class Api(server: String) {
         cookie?.let { header("Cookie", it).header("Origin", base.trimEnd('/')) }
     }
 
-    private suspend fun call(req: Request): ByteArray = withContext(Dispatchers.IO) {
-        client.newCall(req).execute().use { r ->
-            val body = r.body.bytes()
-            if (!r.isSuccessful) throw HttpError(r.code, String(body).take(2000))
-            body
-        }
+    private suspend fun callJson(build: () -> Request): JSONObject {
+        val req = withContext(Dispatchers.IO) { build() }
+        return await(req) { JSONObject(it.string()) }
     }
 
-    suspend fun get(path: String) = JSONObject(String(call(request(path).build())))
+    suspend fun get(path: String): JSONObject = callJson { request(path).build() }
 
-    suspend fun bytes(path: String) = call(request(path).build())
+    suspend fun getArray(path: String): JSONArray = await(request(path).build()) { JSONArray(it.string()) }
 
-    suspend fun text(path: String) = String(bytes(path.trimStart('/')), Charsets.UTF_8)
-
-    suspend fun post(path: String, body: JSONObject = JSONObject()): JSONObject {
-        val req = request(path).post(body.toString().toRequestBody(JSON)).build()
-        return JSONObject(String(call(req)))
+    suspend fun bytes(path: String): ByteArray {
+        val c = if (path.startsWith("api/files/")) (mediaClient ?: client) else client
+        return await(request(path).build(), c) { it.bytes() }
     }
 
-    suspend fun put(path: String, body: JSONObject = JSONObject()): JSONObject {
-        val req = request(path).put(body.toString().toRequestBody(JSON)).build()
-        return JSONObject(String(call(req)))
-    }
+    suspend fun text(path: String): String = await(request(path.trimStart('/')).build()) { it.string() }
 
-    suspend fun patch(path: String, body: JSONObject = JSONObject()): JSONObject {
-        val req = request(path).patch(body.toString().toRequestBody(JSON)).build()
-        return JSONObject(String(call(req)))
-    }
+    suspend fun post(path: String, body: JSONObject = JSONObject()): JSONObject =
+        callJson { request(path).post(body.toString().toRequestBody(JSON)).build() }
 
-    suspend fun delete(path: String): JSONObject {
-        val req = request(path).delete().build()
-        return JSONObject(String(call(req)))
-    }
+    suspend fun put(path: String, body: JSONObject = JSONObject()): JSONObject =
+        callJson { request(path).put(body.toString().toRequestBody(JSON)).build() }
+
+    suspend fun patch(path: String, body: JSONObject = JSONObject()): JSONObject =
+        callJson { request(path).patch(body.toString().toRequestBody(JSON)).build() }
+
+    suspend fun delete(path: String): JSONObject =
+        callJson { request(path).delete().build() }
 
     /**
      * A call as the web page makes it (the password sign-in): with the server's own Origin, keeping the session cookie it sets.
@@ -120,29 +126,35 @@ class Api(server: String) {
         }
     }
 
-    /** Runs a call that stops at once when its coroutine is cancelled, reading the body with [read]. */
-    private suspend fun <T> await(req: Request, read: (okhttp3.ResponseBody) -> T): T = suspendCancellableCoroutine { cont ->
-        val call = client.newCall(req)
-        cont.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, e: IOException) = cont.resumeWithException(e)
-            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) = response.use { r ->
-                try {
-                    if (!r.isSuccessful) throw HttpError(r.code, r.body.string().take(2000))
-                    cont.resume(read(r.body))
-                } catch (e: Exception) {
-                    cont.resumeWithException(e)
+    /** Runs a call that stops at once when its coroutine is cancelled, reading the body with [read] on OkHttp's IO thread. */
+    private suspend fun <T> await(req: Request, http: OkHttpClient = client, read: (okhttp3.ResponseBody) -> T): T =
+        suspendCancellableCoroutine { cont ->
+            val call = http.newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
                 }
-            }
-        })
-    }
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) = response.use { r ->
+                    try {
+                        if (!r.isSuccessful) throw HttpError(r.code, r.body.string().take(2000))
+                        val value = read(r.body)
+                        if (cont.isActive) cont.resume(value)
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                }
+            })
+        }
 
     /** A 16 kHz mono WAV to transcribe, with the context hint (docs/asr.md): {text, raw, fixed, ...}. */
     suspend fun asr(wav: ByteArray, hint: JSONObject): JSONObject {
-        // A header is ASCII: anything else in the draft goes as a JSON escape.
-        val h = buildString { for (c in hint.toString()) if (c.code < 0x80) append(c) else append("\\u%04x".format(c.code)) }
-        val req = request("api/asr").header("X-Seimei-Asr", h).post(wav.toRequestBody(WAV)).build()
-        return JSONObject(await(req) { it.string() })
+        val req = withContext(Dispatchers.IO) {
+            // A header is ASCII: anything else in the draft goes as a JSON escape.
+            val h = buildString { for (c in hint.toString()) if (c.code < 0x80) append(c) else append("\\u%04x".format(c.code)) }
+            request("api/asr").header("X-Seimei-Asr", h).post(wav.toRequestBody(WAV)).build()
+        }
+        return await(req) { JSONObject(it.string()) }
     }
 
     /** Streams a file up to the server; [open] is read once, never held in memory whole. */
@@ -162,7 +174,7 @@ class Api(server: String) {
             }
         }
         val req = request("api/upload?name=" + URLEncoder.encode(name, "UTF-8")).post(body).build()
-        return JSONObject(await(req) { it.string() })
+        return await(req) { JSONObject(it.string()) }
     }
 
     /** Streams a server file into [out], telling [progress] the bytes so far. */
@@ -222,7 +234,21 @@ class Api(server: String) {
         client.newBuilder().readTimeout(0, TimeUnit.SECONDS).pingInterval(45, TimeUnit.SECONDS).build()
             .newWebSocket(request(path).build(), listener)
 
+    /** Empties the on-disk media cache (call on IO when logging out or unpairing). */
+    fun clearMediaCache() {
+        runCatching { mediaCache?.evictAll() }
+    }
+
+    /** Releases OkHttp pools, threads, and disk cache when this Api instance is replaced or cleared. */
+    fun close() {
+        current?.cancel()
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+        runCatching { mediaCache?.close() }
+    }
+
     companion object {
+        const val MEDIA_CACHE_BYTES = 48L shl 20
         val JSON = "application/json".toMediaType()
         val OCTET = "application/octet-stream".toMediaType()
         val WAV = "audio/wav".toMediaType()
