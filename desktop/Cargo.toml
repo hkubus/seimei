@@ -19,7 +19,7 @@ base64 = "0.22.1"
 bytes = "1"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "gzip", "rustls-tls-native-roots", "stream"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "gzip", "http2", "rustls-tls-native-roots", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 toml_edit = { version = "0.25", features = ["serde"] }
