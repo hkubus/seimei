@@ -1,12 +1,12 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, plural, scrollToBottom, cancelScrollToBottom } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, plural, scrollToBottom, cancelScrollToBottom, syncChildren } from './util.js';
 import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive, finalizeLive, releaseMedia } from './chat.js';
 import { sentDictated } from './mic.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
 import { THR } from './threads.js';
-import { swarmCards } from './swarms.js';
+import { swarmCards, swarmPageOpen } from './swarms.js';
 
 const page = $('agents');
 const sp = $('spage');
@@ -79,12 +79,17 @@ function markSeen(s) {
 
 let all = null;
 let allFetch = 0;
+let agentsDirty = false;
+let allDirty = false;
 // The Finished disclosure on the Agents page survives a reload, like the per-thread groups do.
 const FIN_KEY = 'seimei.ag.finished';
 let finishedOpen = false;
 try { finishedOpen = localStorage.getItem(FIN_KEY) === '1'; } catch {}
 
+const agentsVisible = () => S.tab === 'agents' && !pageOpen() && !swarmPageOpen() && !document.hidden;
+
 export function setWorkers(ev) {
+  const prevTotal = S.workersTotal;
   S.workers = ev.list;
   S.workersTotal = ev.total ?? S.workersTotal;
   if (P?.kind === 'worker') {
@@ -95,19 +100,28 @@ export function setWorkers(ev) {
       head();
     }
   }
-  // The full list (finished ones from days ago too) is fetched only while the tab shows.
-  if (S.tab === 'agents') refreshAll();
+  // Fetch the full worker list only when the total changed and the Agents tab is actually uncovered and visible.
+  if (ev.total != null && ev.total !== prevTotal) {
+    if (agentsVisible()) refreshAll();
+    else allDirty = true;
+  }
   changed();
 }
 
-async function refreshAll() {
+async function refreshAll(force = false) {
+  if (!agentsVisible()) {
+    allDirty = true;
+    return;
+  }
   const now = Date.now();
-  if (now - allFetch < 2000) return;
+  if (!force && now - allFetch < 2000) return;
   allFetch = now;
   const r = await getJSON('api/workers');
   if (r) {
     all = r.workers;
-    renderAgents();
+    allDirty = false;
+    if (agentsVisible()) renderAgents();
+    else agentsDirty = true;
   }
 }
 
@@ -174,10 +188,26 @@ export function agentCounts() {
 
 function changed() {
   hooks.chrome();
-  if (S.tab === 'agents') renderAgents();
+  if (agentsVisible()) renderAgents();
+  else if (S.tab === 'agents') agentsDirty = true;
 }
 // swarms.js calls this when a snapshot changes while the Agents page shows.
-hooks.agentsRender = () => { if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) renderAgents(); };
+hooks.agentsRender = () => {
+  if (agentsVisible() && !arch.isOpen()) renderAgents();
+  else if (S.tab === 'agents') agentsDirty = true;
+};
+hooks.agentsSync = () => {
+  syncAgentsTimer();
+  if (!agentsVisible()) return;
+  if (agentsDirty) {
+    agentsDirty = false;
+    renderAgents();
+  }
+  if (allDirty) {
+    allDirty = false;
+    refreshAll();
+  }
+};
 
 let agentsTimeTimer = 0;
 export function refreshRelativeTimes(root) {
@@ -189,10 +219,10 @@ export function refreshRelativeTimes(root) {
   }
 }
 function syncAgentsTimer() {
-  const on = !document.hidden && S.tab === 'agents' && !arch.isOpen() && !pageOpen();
+  const on = agentsVisible() && !arch.isOpen();
   if (on && !agentsTimeTimer) {
     agentsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'agents' || arch.isOpen() || pageOpen()) return syncAgentsTimer();
+      if (!agentsVisible() || arch.isOpen()) return syncAgentsTimer();
       refreshRelativeTimes(page);
     }, 30000);
   } else if (!on && agentsTimeTimer) {
@@ -318,7 +348,10 @@ const arch = createArchiveView({
   match: (x, q) => x.find.some((f) => f && f.toLowerCase().includes(q)),
   renderBody: (hits, q) => [hits.length ? group(q ? 'Matches' : '', 'done', hits, q)
     : el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.')],
-  onChange: renderAgents,
+  onChange: () => {
+    if (arch.isOpen()) refreshAll(true);
+    renderAgents();
+  },
 });
 export const archOpen = arch.isOpen;
 export const closeArch = arch.close;
@@ -372,8 +405,44 @@ let tgroupOpen = {};
 try { tgroupOpen = JSON.parse(localStorage.getItem(TGROUPS_KEY) || '{}'); } catch {}
 const saveTgroups = () => { try { localStorage.setItem(TGROUPS_KEY, JSON.stringify(tgroupOpen)); } catch {} };
 
+const agentsRowCache = new Map();
+const agentsSecCache = new Map();
+
+function rowSig(x) {
+  return `${x.state}|${x.bad ? 1 : 0}|${x.archived ? 1 : 0}|${x.name}|${x.quiet ? 1 : 0}|${x.since || 0}|${x.unread || (x.fresh ? 1 : 0)}|${x.project || ''}|${x.line || ''}|${x.end || ''}|${x.icon || ''}|${x.sent ? 1 : 0}`;
+}
+
+function cachedRow(x, seenRows) {
+  const key = `${x.kind}:${x.id}`;
+  seenRows.add(key);
+  const sig = rowSig(x);
+  const hit = agentsRowCache.get(key);
+  if (hit && hit.sig === sig) return hit.el;
+  const node = row(x);
+  agentsRowCache.set(key, { el: node, sig });
+  return node;
+}
+
+function cachedGroup(key, title, cls, items, seenRows, seenSecs) {
+  seenSecs.add(key);
+  let rec = agentsSecCache.get(key);
+  if (!rec) {
+    const sec = el('section', `agroup ${cls}`);
+    const h = el('h2', null, title);
+    h.hidden = !title;
+    sec.append(h);
+    rec = { sec, h };
+    agentsSecCache.set(key, rec);
+  }
+  rec.sec.className = `agroup ${cls}`;
+  if (rec.h.textContent !== title) rec.h.textContent = title;
+  rec.h.hidden = !title;
+  syncChildren(rec.sec, [rec.h, ...items.map((x) => cachedRow(x, seenRows))]);
+  return rec.sec;
+}
+
 // Collapsible per-thread groups for shikigami owned by project threads.
-function threadGroups() {
+function threadGroups(seenRows, seenSecs) {
   const byId = new Map();
   for (const w of all || []) {
     if (!w.archived && w.state !== 'released' && !w.swarm_id && w.owner_thread) byId.set(w.id, w);
@@ -405,73 +474,114 @@ function threadGroups() {
     || b.latest - a.latest);
 
   return groups.map((g) => {
+    const key = `tgroup:${g.tid}`;
+    seenSecs.add(key);
     const open = g.tid in tgroupOpen ? !!tgroupOpen[g.tid] : (g.asking > 0 || g.working > 0);
-    const sec = el('section', `agroup ag-tgroup${open ? ' open' : ''}${g.asking > 0 ? ' has-ask' : ''}`);
-    const headRow = el('div', 'ag-thead-row');
-    const toggle = el('button', 'ag-thead sl');
-    toggle.type = 'button';
-    toggle.setAttribute('aria-expanded', String(open));
-    const sum = el('span', 'ag-tsum');
-    if (g.asking > 0) sum.append(el('span', 'ag-pill ask', `${g.asking} asking`));
-    if (g.working > 0) sum.append(el('span', 'ag-pill work', `${g.working} working`));
-    sum.append(el('span', 'ag-pill', String(g.items.length)));
-    const chev = svg(ICON.down, 18);
-    chev.classList.add('chev');
-    toggle.append(svg(THR, 18), el('b', 'ag-tname', g.name), sum, chev);
-    toggle.addEventListener('click', () => {
-      tgroupOpen[g.tid] = !open;
-      saveTgroups();
-      renderAgents();
-    });
-    const goBtn = el('button', 'ag-tgo sl');
-    goBtn.type = 'button';
-    goBtn.setAttribute('aria-label', `Open thread ${g.name}`);
-    goBtn.title = `Open thread ${g.name}`;
-    goBtn.append(svg('M5 12h14M13 6l6 6-6 6', 18));
-    goBtn.addEventListener('click', () => hooks.openThread?.(g.tid));
-    headRow.append(toggle, goBtn);
-    sec.append(headRow);
-    if (open) {
+    let rec = agentsSecCache.get(key);
+    if (!rec) {
+      const sec = el('section', 'agroup ag-tgroup');
+      const headRow = el('div', 'ag-thead-row');
+      const toggle = el('button', 'ag-thead sl');
+      toggle.type = 'button';
+      const nameEl = el('b', 'ag-tname');
+      const sum = el('span', 'ag-tsum');
+      const chev = svg(ICON.down, 18);
+      chev.classList.add('chev');
+      toggle.append(svg(THR, 18), nameEl, sum, chev);
+      const goBtn = el('button', 'ag-tgo sl');
+      goBtn.type = 'button';
+      goBtn.append(svg('M5 12h14M13 6l6 6-6 6', 18));
+      headRow.append(toggle, goBtn);
       const body = el('div', 'ag-tbody');
-      body.append(...g.items.map((x) => row(x)));
-      sec.append(body);
+      rec = { sec, headRow, toggle, nameEl, sum, goBtn, body, open, sumSig: '' };
+      toggle.addEventListener('click', () => {
+        tgroupOpen[g.tid] = !rec.open;
+        saveTgroups();
+        renderAgents();
+      });
+      goBtn.addEventListener('click', () => hooks.openThread?.(g.tid));
+      agentsSecCache.set(key, rec);
     }
-    return sec;
+    rec.open = open;
+    rec.sec.className = `agroup ag-tgroup${open ? ' open' : ''}${g.asking > 0 ? ' has-ask' : ''}`;
+    rec.toggle.setAttribute('aria-expanded', String(open));
+    if (rec.nameEl.textContent !== g.name) {
+      rec.nameEl.textContent = g.name;
+      rec.goBtn.setAttribute('aria-label', `Open thread ${g.name}`);
+      rec.goBtn.title = `Open thread ${g.name}`;
+    }
+    const sumSig = `${g.asking}|${g.working}|${g.items.length}`;
+    if (rec.sumSig !== sumSig) {
+      rec.sumSig = sumSig;
+      const pills = [];
+      if (g.asking > 0) pills.push(el('span', 'ag-pill ask', `${g.asking} asking`));
+      if (g.working > 0) pills.push(el('span', 'ag-pill work', `${g.working} working`));
+      pills.push(el('span', 'ag-pill', String(g.items.length)));
+      rec.sum.replaceChildren(...pills);
+    }
+    if (open) {
+      syncChildren(rec.body, g.items.map((x) => cachedRow(x, seenRows)));
+      syncChildren(rec.sec, [rec.headRow, rec.body]);
+    } else {
+      syncChildren(rec.sec, [rec.headRow]);
+    }
+    return rec.sec;
   });
 }
 
 // Finished swarms and done agents fold under one disclosure, collapsed until the user opens it.
-function finishedSection(nodes, count) {
-  const sec = el('section', `agroup ag-finished${finishedOpen ? ' open' : ''}`);
-  const headRow = el('div', 'ag-thead-row');
-  const toggle = el('button', 'ag-thead sl');
-  toggle.type = 'button';
-  toggle.setAttribute('aria-expanded', String(finishedOpen));
-  const chev = svg(ICON.down, 18);
-  chev.classList.add('chev');
-  toggle.append(svg(ICON.arch, 18), el('b', 'ag-tname', `Finished (${count})`), chev);
-  toggle.addEventListener('click', () => {
-    finishedOpen = !finishedOpen;
-    try { localStorage.setItem(FIN_KEY, finishedOpen ? '1' : '0'); } catch {}
-    renderAgents();
-  });
-  headRow.append(toggle);
-  sec.append(headRow);
-  if (finishedOpen) {
+function finishedSection(nodes, count, seenSecs) {
+  const key = 'finished';
+  seenSecs.add(key);
+  let rec = agentsSecCache.get(key);
+  if (!rec) {
+    const sec = el('section', 'agroup ag-finished');
+    const headRow = el('div', 'ag-thead-row');
+    const toggle = el('button', 'ag-thead sl');
+    toggle.type = 'button';
+    const titleEl = el('b', 'ag-tname');
+    const chev = svg(ICON.down, 18);
+    chev.classList.add('chev');
+    toggle.append(svg(ICON.arch, 18), titleEl, chev);
+    toggle.addEventListener('click', () => {
+      finishedOpen = !finishedOpen;
+      try { localStorage.setItem(FIN_KEY, finishedOpen ? '1' : '0'); } catch {}
+      renderAgents();
+    });
+    headRow.append(toggle);
     const body = el('div', 'ag-tbody');
-    body.append(...nodes);
-    sec.append(body);
+    rec = { sec, headRow, toggle, titleEl, body };
+    agentsSecCache.set(key, rec);
   }
-  return sec;
+  rec.sec.className = `agroup ag-finished${finishedOpen ? ' open' : ''}`;
+  rec.toggle.setAttribute('aria-expanded', String(finishedOpen));
+  const label = `Finished (${count})`;
+  if (rec.titleEl.textContent !== label) rec.titleEl.textContent = label;
+  if (finishedOpen) {
+    syncChildren(rec.body, nodes);
+    syncChildren(rec.sec, [rec.headRow, rec.body]);
+  } else {
+    syncChildren(rec.sec, [rec.headRow]);
+  }
+  return rec.sec;
 }
 
 function renderAgents() {
+  if (!agentsVisible()) {
+    if (S.tab === 'agents') agentsDirty = true;
+    return;
+  }
+  agentsDirty = false;
   if (arch.isOpen()) {
+    agentsRowCache.clear();
+    agentsSecCache.clear();
     const top = page.scrollTop;
     arch.render();
     page.scrollTop = top;
     return;
   }
+  const seenRows = new Set();
+  const seenSecs = new Set();
   // Swarm members sit in their swarm's card; thread-owned shikigami fold into per-thread groups below.
   const standalone = (w) => !w.swarm_id && !w.owner_thread;
   const items = [...S.workers.filter((w) => ACTIVE.has(w.state) && standalone(w)).map(fromWorker), ...S.sessions.map(fromSession)]
@@ -483,34 +593,56 @@ function renderAgents() {
   const paused = ended.filter((w) => w.state === 'paused');
   const done = ended.filter((w) => w.state !== 'paused');
   const parts = [...swarmCards(true)];
-  if (ask.length) parts.push(group('Needs you', 'ask', ask));
-  if (work.length) parts.push(group('Working', 'work', work));
-  if (paused.length) parts.push(group('Paused', 'done', paused.map(fromWorker)));
-  if (idle.length) parts.push(group('Idle', 'idle', idle));
-  parts.push(...threadGroups());
+  if (ask.length) parts.push(cachedGroup('ask', 'Needs you', 'ask', ask, seenRows, seenSecs));
+  if (work.length) parts.push(cachedGroup('work', 'Working', 'work', work, seenRows, seenSecs));
+  if (paused.length) parts.push(cachedGroup('paused', 'Paused', 'done', paused.map(fromWorker), seenRows, seenSecs));
+  if (idle.length) parts.push(cachedGroup('idle', 'Idle', 'idle', idle, seenRows, seenSecs));
+  parts.push(...threadGroups(seenRows, seenSecs));
   const finishedSwarms = swarmCards(false);
   const finishedCount = done.length + finishedSwarms.length;
   if (finishedCount) {
-    parts.push(finishedSection([...finishedSwarms, ...done.map((w) => row(fromWorker(w)))], finishedCount));
+    const finNodes = finishedOpen ? [...finishedSwarms, ...done.map((w) => cachedRow(fromWorker(w), seenRows))] : [];
+    parts.push(finishedSection(finNodes, finishedCount, seenSecs));
   }
   const archCount = archived().length;
-  if (archCount) parts.push(arch.row(`${archCount} archived agent${archCount === 1 ? '' : 's'}`));
+  if (archCount) {
+    seenSecs.add('arch');
+    const archLabel = `${archCount} archived agent${archCount === 1 ? '' : 's'}`;
+    let rec = agentsSecCache.get('arch');
+    if (!rec || rec.label !== archLabel) {
+      rec = { el: arch.row(archLabel), label: archLabel };
+      agentsSecCache.set('arch', rec);
+    }
+    parts.push(rec.el);
+  }
   if (!parts.length) {
-    const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No shikigami or sessions yet'));
+    seenSecs.add('empty');
+    let empty = agentsSecCache.get('empty');
+    if (!empty) {
+      empty = el('div', 'empty');
+      empty.append(el('b', null, 'No shikigami or sessions yet'));
+      agentsSecCache.set('empty', empty);
+    }
     parts.push(empty);
   }
-  const top = page.scrollTop;
-  page.replaceChildren(...parts);
-  page.scrollTop = top;
+  syncChildren(page, parts);
+  for (const k of agentsRowCache.keys()) if (!seenRows.has(k)) agentsRowCache.delete(k);
+  for (const k of agentsSecCache.keys()) if (!seenSecs.has(k)) agentsSecCache.delete(k);
 }
 
 export function showAgents() {
   arch.sync();
-  renderAgents();
+  agentsDirty = false;
+  allDirty = false;
+  if (agentsVisible()) {
+    renderAgents();
+    allFetch = 0;
+    refreshAll(true);
+  } else {
+    agentsDirty = true;
+    allDirty = true;
+  }
   syncAgentsTimer();
-  allFetch = 0;
-  refreshAll();
 }
 
 // ---------- the page of one agent ----------
@@ -1128,9 +1260,7 @@ async function loadPageEarlier() {
       const next = cur.nextElementSibling;
       const id = cur.dataset?.id || '';
       if (id && incomingIds.has(id) && isPinnedCard(cur)) {
-        unobserveClips(cur);
-        unobserveCharts(cur);
-        releaseMedia(cur);
+        releasePageDom(cur);
         cur.remove();
         replaced.add(id);
       }
@@ -1210,10 +1340,18 @@ function blankPageLive() {
   return { node: null, text: '', frozenAt: 0, frozenNodes: 0, consumed: 0, frozenText: '', openCode: null, raf: 0, timer: 0, lastFlush: 0, dirty: false };
 }
 
+function releasePageDom(root) {
+  if (!root) return;
+  unobserveCharts(root);
+  unobserveClips(root);
+  releaseMedia(root);
+}
+
 function clearPageLive() {
   if (!P?.live) return;
   if (P.live.raf) cancelAnimationFrame(P.live.raf);
   if (P.live.timer) clearTimeout(P.live.timer);
+  releasePageDom(P.live.node);
   P.live.node?.remove();
   P.live = blankPageLive();
 }
@@ -1289,13 +1427,12 @@ function stick(force = false) {
 
 // Draws what is new (an event with an id already drawn is skipped) and keeps the page's last KEEP_PAGE events.
 const KEEP_PAGE = 400;
+const MAX_PAGE = 600;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
 const SHAPE = 5;
 function resetTimeline() {
   clearPageLive();
-  unobserveCharts(P.thread);
-  unobserveClips(P.thread);
-  releaseMedia(P.thread);
+  releasePageDom(P.thread);
   P.thread.replaceChildren();
   P.older.hidden = true;
   P.older.disabled = false;
@@ -1322,6 +1459,9 @@ function trimPageDom() {
   if (!P) return false;
   const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
   if (!keepIds.size) return false;
+  const anchor = !P.pinned;
+  const prevH = anchor ? P.main.scrollHeight : 0;
+  const prevTop = anchor ? P.main.scrollTop : 0;
   let removed = false;
   let cur = P.thread.firstElementChild;
   while (cur) {
@@ -1329,15 +1469,17 @@ function trimPageDom() {
     const id = cur.dataset?.id || '';
     const keep = isPinnedCard(cur);
     if (id && !keepIds.has(id) && !keep) {
-      unobserveClips(cur);
-      unobserveCharts(cur);
-      releaseMedia(cur);
+      releasePageDom(cur);
       cur.remove();
       removed = true;
     }
     cur = next;
   }
   if (removed) {
+    if (anchor) {
+      const delta = prevH - P.main.scrollHeight;
+      if (delta > 0) P.main.scrollTop = Math.max(0, prevTop - delta);
+    }
     let first = 0;
     for (let n = P.thread.firstElementChild; n; n = n.nextElementSibling) {
       const nid = Number(n.dataset?.id);
@@ -1348,6 +1490,7 @@ function trimPageDom() {
     }
     if (first > 0) P.firstId = first;
     syncPageOlder();
+    P.renderer?.pruneDisconnected();
   }
   return removed;
 }
@@ -1369,11 +1512,12 @@ function add(events, reset = false) {
       updated = true;
     }
   }
+  const limit = P.loadedEarlier ? MAX_PAGE : KEEP_PAGE;
   // A worker or thread catch-up fetch can overlap a newer stream flash: rebuild in id order so tool calls and results stay paired.
   const outOfOrder = !reset && P.kind !== 'session' && fresh.some((ev) => typeof ev.id === 'number' && ev.id < P.last);
   if (outOfOrder) {
     const sorted = P.raw.concat(fresh).sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
-    const merged = P.loadedEarlier ? sorted : sorted.slice(-KEEP_PAGE);
+    const merged = sorted.slice(-limit);
     const keepLoaded = P.loadedEarlier;
     resetTimeline();
     P.loadedEarlier = keepLoaded;
@@ -1398,8 +1542,8 @@ function add(events, reset = false) {
     }
     if (fresh.length) {
       P.empty?.remove();
-      P.raw = P.loadedEarlier ? P.raw.concat(fresh) : P.raw.concat(fresh).slice(-KEEP_PAGE);
-      if (!P.loadedEarlier && P.byId.size > KEEP_PAGE + 60) {
+      P.raw = P.raw.concat(fresh).slice(-limit);
+      if (P.byId.size > limit + 60) {
         const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
         const pinnedIds = new Set();
         for (let n = P.thread.firstElementChild; n; n = n.nextElementSibling) {
@@ -1408,7 +1552,7 @@ function add(events, reset = false) {
         }
         for (const k of P.byId.keys()) if (!keepIds.has(k) && !pinnedIds.has(k)) P.byId.delete(k);
       }
-      if (!P.loadedEarlier && P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) trimPageDom();
+      if (P.thread.childElementCount > limit + 60) trimPageDom();
     }
   }
   if (fresh.some((ev) => /^(assistant|tool|update|system|approval)$/.test(ev.type))) clearPageLive();
@@ -1528,7 +1672,18 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   if (P?.live?.dirty) schedulePageLive(P);
-  if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) refreshRelativeTimes(page);
+  if (agentsVisible()) {
+    if (agentsDirty) {
+      agentsDirty = false;
+      renderAgents();
+    } else if (!arch.isOpen()) {
+      refreshRelativeTimes(page);
+    }
+    if (allDirty) {
+      allDirty = false;
+      refreshAll();
+    }
+  }
   // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
   if (S.online) refreshPage();
 });
@@ -1901,16 +2056,16 @@ function build(kind, id, row) {
   banner.hidden = true;
   const diffbar = el('details', 'diffbar');
   diffbar.hidden = true;
-  sp.replaceChildren(bar, banner, diffbar, main, jumpBtn, foot);
-
   if (P) {
     clearPageLive();
+    releasePageDom(P.thread);
     cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+    P.grow?.disconnect();
   }
-  P?.grow?.disconnect();
+  sp.replaceChildren(bar, banner, diffbar, main, jumpBtn, foot);
   P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', main, thread, older, jump: jumpBtn, foot, form, live: blankPageLive(), empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread, null, { consumeLive: (ev) => takePageLive(ev) }), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
     stopping: false, stopTimer: 0, draftTimer: 0 };
@@ -2185,9 +2340,7 @@ export function closePage(swift = false) {
   const done = () => {
     closing = null;
     sp.hidden = true;
-    unobserveCharts(sp);
-    unobserveClips(sp);
-    releaseMedia(sp);
+    releasePageDom(sp);
     sp.replaceChildren();
     document.body.classList.remove('spage-open');
     syncAgentsTimer();

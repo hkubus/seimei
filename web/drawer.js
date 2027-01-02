@@ -193,6 +193,7 @@ function ensureUI() {
 }
 
 export function renderDrawer() {
+  hooks.agentsSync?.();
   if (!drawerOpen() && !isRail()) return;
   const d = ensureUI();
   const tab = S.tab;
@@ -576,6 +577,7 @@ $('drawer-scrim').addEventListener('click', closeDrawer);
 const SLOP = 10;
 const COMMIT = 56;
 const HOLD = 500;
+const EDGE = 36;
 let swipe = null;
 
 // Whether something under the finger takes a sideways swipe itself: a box that can still scroll that way, or a task row (a swipe right ticks it).
@@ -589,7 +591,7 @@ function takes(el, right) {
   return false;
 }
 
-// Attach the non-passive touchmove listener only while a swipe candidate is active so vertical scrolls stay on the compositor.
+// Only attach a non-passive touchmove when the drawer is open or the touch begins at the left swipe edge, so normal vertical scrolls stay on the compositor.
 function endSwipe() {
   swipe = null;
   document.removeEventListener('touchmove', onSwipeMove);
@@ -609,7 +611,7 @@ function onSwipeMove(e) {
     }
     swipe.ours = true;
   }
-  if (e.cancelable) e.preventDefault();
+  if (swipe.blocking && e.cancelable) e.preventDefault();
   if (!swipe.open && dx > COMMIT) {
     endSwipe();
     openDrawer();
@@ -625,8 +627,9 @@ document.addEventListener('touchstart', (e) => {
   const open = drawerOpen();
   if (!open && (pageOpen() || swarmPageOpen() || sheetOpen() || viewing() || artifactOpen())) return;
   const p = e.touches[0];
-  swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
-  document.addEventListener('touchmove', onSwipeMove, { passive: false });
+  const blocking = open || p.clientX <= EDGE;
+  swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false, blocking };
+  document.addEventListener('touchmove', onSwipeMove, { passive: !blocking });
 }, { passive: true });
 document.addEventListener('touchend', endSwipe, { passive: true });
 document.addEventListener('touchcancel', endSwipe, { passive: true });
