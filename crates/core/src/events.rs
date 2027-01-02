@@ -62,6 +62,17 @@ impl Drop for ClientSub {
     }
 }
 
+/// Keeps `has_subscribers()` true for an external UI stream that is fed by its own fanout.
+pub struct ClientGuard {
+    clients: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct Inner {
     events: VecDeque<(Event, usize)>,
     cache_cap: usize,
@@ -508,6 +519,13 @@ impl EventLog {
         ClientSub { rx, clients: self.clients.clone() }
     }
 
+    /// Marks an external UI stream as connected without registering a second event queue on this log.
+    pub fn client_guard(&self) -> ClientGuard {
+        self.clients.fetch_add(1, Ordering::AcqRel);
+        self.sub_wake.notify_waiters();
+        ClientGuard { clients: self.clients.clone() }
+    }
+
     /// True while at least one external UI client stream is attached.
     pub fn has_subscribers(&self) -> bool {
         self.clients.load(Ordering::Acquire) > 0
@@ -816,9 +834,6 @@ impl EventLog {
         };
         let mut rev = Vec::with_capacity(limit.min(4096));
         let _ = visit_lines_rev(&mut file, 0, stop_at, |line| {
-            if parse_id(line).is_some_and(|eid| eid >= upper) {
-                return true;
-            }
             if let Ok(ev) = serde_json::from_slice::<Value>(line) {
                 if id(&ev) >= upper {
                     return true;
@@ -1321,6 +1336,27 @@ mod tests {
         assert!(reset);
         assert_eq!(evs.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![12, 13, 14, 15]);
 
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn before_with_last_scans_disk_once_and_respects_the_upper_bound() {
+        let (l, p) = log("before-disk");
+        for i in 1..=20 {
+            let _ = l.add(json!({"type": "user", "text": format!("m{i}")})).unwrap();
+        }
+        // Cache only the newest two events so older pages come from the reverse disk scan.
+        l.set_cache(2);
+        let (page, last) = l.before_with_last(Some(18), 5);
+        assert_eq!(last, 20);
+        assert_eq!(page.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![13, 14, 15, 16, 17]);
+        let (newest, last) = l.before_with_last(None, 4);
+        assert_eq!(last, 20);
+        assert_eq!(newest.iter().map(|e| id(e)).collect::<Vec<_>>(), vec![17, 18, 19, 20]);
+        // An unknown upper bound yields nothing while the snapshot still reports the head.
+        let (none, last) = l.before_with_last(Some(1), 5);
+        assert!(none.is_empty());
+        assert_eq!(last, 20);
         let _ = std::fs::remove_file(&p);
     }
 

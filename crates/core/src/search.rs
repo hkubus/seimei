@@ -1,5 +1,7 @@
 //! History search: the messages of the chat, the side threads and the shikigami that hold every word of a query, newest first.
 
+use std::io::{Read, Seek, SeekFrom};
+
 use crate::events::EventLog;
 use serde_json::{Value, json};
 
@@ -42,6 +44,46 @@ struct Hit {
     lane: String,
     parts: Vec<String>,
     who: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct TimeRow {
+    #[serde(default)]
+    t: f64,
+}
+
+/// The newest timestamp a log can hold and its file mtime, read from the tail without scanning the file.
+fn newest_time(log: &EventLog) -> (f64, f64) {
+    let Ok(mut file) = std::fs::File::open(log.path()) else { return (0.0, 0.0) };
+    let Ok(meta) = file.metadata() else { return (0.0, 0.0) };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64());
+    let len = meta.len();
+    let mut newest = mtime;
+    if len > 0 {
+        let window = len.min(16 * 1024);
+        if file.seek(SeekFrom::Start(len - window)).is_ok() {
+            let mut buf = vec![0u8; window as usize];
+            if file.read_exact(&mut buf).is_ok() {
+                for line in buf.rsplit(|&b| b == b'\n') {
+                    let trimmed = line.trim_ascii();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(row) = serde_json::from_slice::<TimeRow>(trimmed)
+                        && row.t > 0.0
+                    {
+                        newest = row.t;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (newest, mtime)
 }
 
 /// ASCII case-insensitive substring check on raw bytes without allocating.
@@ -89,8 +131,8 @@ fn matches_all(text: &str, words: &[String], all_ascii: bool) -> bool {
     }
 }
 
-/// Streams each log from disk, prefiltering raw bytes before JSON parsing, and returns up to `limit` hits newest first.
-/// Keeps only the newest `limit` hits (plus timestamp ties at the boundary) in memory so common queries never buffer whole logs.
+/// Scans logs newest first from disk, prefiltering raw bytes before JSON parsing, and returns up to `limit` hits newest first.
+/// Stops a source once its lines fall before the page floor and skips older sources, so a full page returns without reading every log.
 pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, limit: usize) -> (Vec<Value>, bool) {
     let words = words(query);
     if words.is_empty() || limit == 0 {
@@ -105,46 +147,63 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
     let mut more = false;
     let trim_at = limit.saturating_mul(4).max(128);
     let compact = |found: &mut Vec<Hit>, floor_t: &mut Option<f64>, more: &mut bool| {
+        if found.len() < limit {
+            return;
+        }
         found.sort_by(|a, b| b.t.total_cmp(&a.t));
-        if found.len() > limit {
-            let mut end = limit;
-            while end > 0 && end < found.len() && found[end].t == found[end - 1].t {
-                end += 1;
-            }
-            if end < found.len() {
-                *more = true;
-                found.truncate(end);
-            }
-            *floor_t = found.last().map(|h| h.t);
+        let mut end = limit;
+        while end < found.len() && found[end].t == found[end - 1].t {
+            end += 1;
+        }
+        if end < found.len() {
+            *more = true;
+        }
+        *floor_t = found.get(end - 1).map(|h| h.t);
+        if found.len() >= trim_at {
+            found.truncate(end);
         }
     };
-    for (s_idx, src) in sources.iter().enumerate() {
-        src.log.for_each_line(|line| {
+    let mut order: Vec<(usize, f64, f64)> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, src)| {
+            let (newest, mtime) = newest_time(src.log);
+            (i, newest, mtime)
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    for (s_idx, newest, _) in order {
+        let src = &sources[s_idx];
+        if floor_t.is_some_and(|ft| newest < ft) {
+            // Skipped logs can still hold older hits past the page.
+            more = true;
+            continue;
+        }
+        let mut stopped = false;
+        src.log.for_each_line_rev(|line| {
             if !raw_words.is_empty() && memchr::memmem::find(line, b"\\u").is_none() {
                 for &w in &raw_words {
                     if !contains_ascii_ci(line, w) {
-                        return;
+                        return true;
                     }
                 }
             }
-            let Ok(row) = serde_json::from_slice::<SearchRow>(line) else { return };
+            let Ok(row) = serde_json::from_slice::<SearchRow>(line) else { return true };
             if before.is_some_and(|b| row.t >= b) {
-                return;
+                return true;
             }
-            if more && floor_t.is_some_and(|ft| row.t < ft) {
-                return;
+            if floor_t.is_some_and(|ft| row.t < ft) {
+                stopped = true;
+                return false;
             }
-            let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) else { return };
+            let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) else { return true };
             let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
-            let Some(text) = text.filter(|s| !s.is_empty()) else { return };
+            let Some(text) = text.filter(|s| !s.is_empty()) else { return true };
             if matches_all(&text, &words, all_ascii) {
-                if floor_t.is_some_and(|ft| row.t < ft) {
-                    more = true;
-                    return;
-                }
                 let snippet = parts(&text, &words);
+                let t = row.t;
                 found.push(Hit {
-                    t: row.t,
+                    t,
                     source: s_idx,
                     id: row.id.unwrap_or(Value::Null),
                     kind,
@@ -152,11 +211,16 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
                     parts: snippet,
                     who: row.who,
                 });
-                if found.len() >= trim_at {
+                if (found.len() >= limit && (floor_t.is_none() || t > floor_t.unwrap_or(0.0))) || found.len() >= trim_at
+                {
                     compact(&mut found, &mut floor_t, &mut more);
                 }
             }
+            true
         });
+        if stopped {
+            more = true;
+        }
     }
     found.sort_by(|a, b| b.t.total_cmp(&a.t));
     // A page ends after every hit with its last hit's time, so the next page (before that time) skips none and repeats none.
@@ -366,5 +430,44 @@ mod tests {
         // The Turkish dotted I lowercases to two characters.
         assert_eq!(parts("İstanbul deal", &words("deal")), ["İstanbul ", "deal", ""]);
         assert_eq!(parts("Grüße", &words("grü")), ["", "Grü", "ße"]);
+    }
+
+    #[test]
+    fn reverse_scan_returns_newest_hits_and_pages_into_older_logs() {
+        let logs = TestLogs::new(&[
+            (
+                "chat",
+                "",
+                vec![
+                    ev(1, 1.0, "user", "deal one"),
+                    ev(2, 2.0, "user", "deal two"),
+                    ev(3, 3.0, "user", "deal three"),
+                    ev(4, 4.0, "user", "deal four"),
+                    ev(5, 5.0, "user", "deal five"),
+                ],
+            ),
+            ("worker", "w1", vec![ev(1, 0.5, "assistant", "old deal")]),
+        ]);
+        let (page, more) = logs.search("deal", None, 2);
+        assert_eq!(ids(&page), [("chat".to_string(), 5), ("chat".to_string(), 4)]);
+        assert!(more);
+        let (page, more) = logs.search("deal", page[1]["t"].as_f64(), 2);
+        assert_eq!(ids(&page), [("chat".to_string(), 3), ("chat".to_string(), 2)]);
+        assert!(more);
+        let (page, more) = logs.search("deal", page[1]["t"].as_f64(), 2);
+        assert_eq!(ids(&page), [("chat".to_string(), 1), ("worker".to_string(), 1)]);
+        assert!(!more);
+    }
+
+    #[test]
+    fn reverse_scan_orders_sources_by_their_newest_timestamp_not_file_order() {
+        let logs = TestLogs::new(&[
+            ("chat", "", vec![ev(1, 1.0, "user", "deal old")]),
+            ("thread", "t1", vec![ev(1, 9.0, "assistant", "deal newest")]),
+            ("worker", "w1", vec![ev(1, 5.0, "assistant", "deal middle")]),
+        ]);
+        let (page, more) = logs.search("deal", None, 2);
+        assert_eq!(ids(&page), [("thread".to_string(), 1), ("worker".to_string(), 1)]);
+        assert!(more);
     }
 }

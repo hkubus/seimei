@@ -25,7 +25,7 @@ pub const DEFAULT_LIMIT: usize = 8;
 pub const MAX_LIMIT: usize = 25;
 /// Maximum unique query tokens forwarded to FTS5 so pasted logs cannot exceed SQLite's expression stack.
 const MAX_QUERY_TOKENS: usize = 32;
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 const DB_BUSY_TIMEOUT_MS: i32 = 2000;
 const CHUNK_MAX_CHARS: usize = 4000;
 const EXCERPT_BEFORE: usize = 60;
@@ -167,6 +167,14 @@ fn init_schema(api: &SqliteApi, db: *mut std::ffi::c_void) -> Result<(), (i32, S
              size INTEGER NOT NULL,
              source TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS chunks_meta (
+             rowid INTEGER PRIMARY KEY,
+             source TEXT NOT NULL,
+             path TEXT NOT NULL,
+             heading TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS chunks_meta_path ON chunks_meta(path);
+         CREATE INDEX IF NOT EXISTS chunks_meta_source_heading ON chunks_meta(source, heading);
          CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
              source,
              path,
@@ -361,6 +369,7 @@ fn insert_chunk(
     api: &SqliteApi,
     db: *mut std::ffi::c_void,
     stmt: *mut std::ffi::c_void,
+    meta_stmt: *mut std::ffi::c_void,
     row: Row<'_>,
 ) -> Result<(), (i32, String)> {
     unsafe {
@@ -377,26 +386,61 @@ fn insert_chunk(
         return Err((-1, api.last_error(db)));
     }
     let rc = unsafe { (api.step)(stmt) };
+    if rc != SQLITE_DONE {
+        return Err((rc, api.last_error(db)));
+    }
+    unsafe {
+        (api.reset)(meta_stmt);
+        (api.clear_bindings)(meta_stmt);
+    }
+    if api.bind_str(meta_stmt, 1, row.source) != SQLITE_OK
+        || api.bind_str(meta_stmt, 2, row.path) != SQLITE_OK
+        || api.bind_str(meta_stmt, 3, row.heading) != SQLITE_OK
+    {
+        return Err((-1, api.last_error(db)));
+    }
+    let rc = unsafe { (api.step)(meta_stmt) };
     if rc == SQLITE_DONE { Ok(()) } else { Err((rc, api.last_error(db))) }
 }
 
 fn delete_by_path(api: &SqliteApi, db: *mut std::ffi::c_void, path: &str) -> Result<(), (i32, String)> {
-    let stmt = prepare(api, db, c"DELETE FROM chunks_fts WHERE path = ?1")?;
+    let stmt =
+        prepare(api, db, c"DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks_meta WHERE path = ?1)")?;
     if api.bind_str(stmt.ptr, 1, path) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
     }
     let step_rc = unsafe { (api.step)(stmt.ptr) };
+    if step_rc != SQLITE_DONE {
+        return Err((step_rc, api.last_error(db)));
+    }
+    let meta = prepare(api, db, c"DELETE FROM chunks_meta WHERE path = ?1")?;
+    if api.bind_str(meta.ptr, 1, path) != SQLITE_OK {
+        return Err((-1, api.last_error(db)));
+    }
+    let step_rc = unsafe { (api.step)(meta.ptr) };
     if step_rc == SQLITE_DONE { Ok(()) } else { Err((step_rc, api.last_error(db))) }
 }
 
 fn delete_task_file(api: &SqliteApi, db: *mut std::ffi::c_void, heading_tag: &str) -> Result<(), (i32, String)> {
     // Task rows store their `#id` in `path`, so `heading` carries the originating filename prefix.
-    let stmt = prepare(api, db, c"DELETE FROM chunks_fts WHERE source = 'tasks' AND heading LIKE ?1")?;
+    let stmt = prepare(
+        api,
+        db,
+        c"DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks_meta WHERE source = 'tasks' AND heading LIKE ?1)",
+    )?;
     let pattern = format!("{heading_tag}:%");
     if api.bind_str(stmt.ptr, 1, &pattern) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
     }
     let step_rc = unsafe { (api.step)(stmt.ptr) };
+    if step_rc != SQLITE_DONE {
+        return Err((step_rc, api.last_error(db)));
+    }
+    let meta = prepare(api, db, c"DELETE FROM chunks_meta WHERE source = 'tasks' AND heading LIKE ?1")?;
+    if api.bind_str(meta.ptr, 1, &pattern) != SQLITE_OK {
+        return Err((-1, api.last_error(db)));
+    }
+    let step_rc = unsafe { (api.step)(meta.ptr) };
     if step_rc == SQLITE_DONE { Ok(()) } else { Err((step_rc, api.last_error(db))) }
 }
 
@@ -434,6 +478,7 @@ fn index_tasks_file(
     api: &SqliteApi,
     db: *mut std::ffi::c_void,
     insert_stmt: *mut std::ffi::c_void,
+    meta_stmt: *mut std::ffi::c_void,
     path: &Path,
 ) -> Result<bool, (i32, String)> {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tasks.json");
@@ -466,6 +511,7 @@ fn index_tasks_file(
             api,
             db,
             insert_stmt,
+            meta_stmt,
             Row { source: "tasks", path: id, heading: &heading, body: &body, line: idx + 1, date: &date },
         )?;
     }
@@ -483,13 +529,18 @@ fn index_events(
     api: &SqliteApi,
     db: *mut std::ffi::c_void,
     insert_stmt: *mut std::ffi::c_void,
+    meta_stmt: *mut std::ffi::c_void,
     state_dir: &Path,
 ) -> Result<usize, (i32, String)> {
     let events_path = state_dir.join("events.jsonl");
     let mut file = match File::open(&events_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            api.exec_sql(db, "DELETE FROM chunks_fts WHERE source = 'events'")?;
+            api.exec_sql(
+                db,
+                "DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks_meta WHERE source = 'events'); \
+                 DELETE FROM chunks_meta WHERE source = 'events'",
+            )?;
             set_meta(api, db, "events_offset", "0")?;
             set_meta(api, db, "events_ino", "0")?;
             set_meta(api, db, "events_line", "0")?;
@@ -506,7 +557,11 @@ fn index_events(
     let saved_line = get_meta(api, db, "events_line")?.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
 
     let (mut offset, mut line_no) = if saved_ino != ino || size < saved_offset {
-        api.exec_sql(db, "DELETE FROM chunks_fts WHERE source = 'events'")?;
+        api.exec_sql(
+            db,
+            "DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks_meta WHERE source = 'events'); \
+             DELETE FROM chunks_meta WHERE source = 'events'",
+        )?;
         (0u64, 0usize)
     } else if size == saved_offset {
         return Ok(0);
@@ -515,7 +570,11 @@ fn index_events(
     };
 
     if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
-        api.exec_sql(db, "DELETE FROM chunks_fts WHERE source = 'events'")?;
+        api.exec_sql(
+            db,
+            "DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks_meta WHERE source = 'events'); \
+             DELETE FROM chunks_meta WHERE source = 'events'",
+        )?;
         offset = 0;
         line_no = 0;
         let _ = file.seek(SeekFrom::Start(0));
@@ -572,6 +631,7 @@ fn index_events(
             api,
             db,
             insert_stmt,
+            meta_stmt,
             Row { source: "events", path: &eid, heading: &heading, body: &body, line: line_no, date: &date },
         )?;
         indexed += 1;
@@ -580,6 +640,23 @@ fn index_events(
     set_meta(api, db, "events_ino", &ino.to_string())?;
     set_meta(api, db, "events_line", &line_no.to_string())?;
     Ok(indexed)
+}
+
+/// True when `events.jsonl` has new, rotated or reset lines since the last sync.
+fn events_need_sync(api: &SqliteApi, db: *mut std::ffi::c_void, state_dir: &Path) -> Result<bool, (i32, String)> {
+    let offset = get_meta(api, db, "events_offset")?.and_then(|s| s.parse::<u64>().ok());
+    let ino = get_meta(api, db, "events_ino")?.and_then(|s| s.parse::<u64>().ok());
+    let line = get_meta(api, db, "events_line")?.and_then(|s| s.parse::<u64>().ok());
+    match std::fs::metadata(state_dir.join("events.jsonl")) {
+        Ok(meta) => {
+            let (Some(offset), Some(ino), Some(_)) = (offset, ino, line) else { return Ok(true) };
+            Ok(meta.ino() != ino || meta.len() != offset)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(!matches!((offset, ino, line), (Some(0), Some(0), Some(0))))
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 fn sync_inner(
@@ -593,7 +670,10 @@ fn sync_inner(
     let ver = get_meta(api, conn.ptr, "schema_version")?;
     let mut stats = SyncStats::default();
     if ver.as_deref() != Some(SCHEMA_VERSION) {
-        api.exec_sql(conn.ptr, "DELETE FROM chunks_fts; DELETE FROM file_state; DELETE FROM meta;")?;
+        api.exec_sql(
+            conn.ptr,
+            "DELETE FROM chunks_fts; DELETE FROM chunks_meta; DELETE FROM file_state; DELETE FROM meta;",
+        )?;
         set_meta(api, conn.ptr, "schema_version", SCHEMA_VERSION)?;
         stats.rebuilt = true;
     }
@@ -601,6 +681,26 @@ fn sync_inner(
     let existing = load_file_states(api, conn.ptr)?;
     let sources = collect_sources(state_dir, extra_memory_dir);
     let mut seen = HashSet::new();
+    let mut work = Vec::new();
+    let mut needs = stats.rebuilt;
+    for (source, fpath) in sources {
+        let key = fpath.to_string_lossy().into_owned();
+        seen.insert(key.clone());
+        let Ok(meta) = std::fs::metadata(&fpath) else { continue };
+        let mtime_ns = file_mtime_ns(&meta);
+        let size = meta.len() as i64;
+        if existing.get(&key).is_some_and(|&(m, s, _)| m == mtime_ns && s == size) {
+            continue;
+        }
+        work.push((source, fpath));
+        needs = true;
+    }
+    if existing.keys().any(|k| !seen.contains(k)) {
+        needs = true;
+    }
+    if !needs && !events_need_sync(api, conn.ptr, state_dir)? {
+        return Ok(stats);
+    }
 
     api.exec_sql(conn.ptr, "BEGIN IMMEDIATE")?;
     let res = (|| -> Result<(), (i32, String)> {
@@ -609,10 +709,14 @@ fn sync_inner(
             conn.ptr,
             c"INSERT INTO chunks_fts (source, path, heading, body, line, date) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
+        let meta_stmt = prepare(
+            api,
+            conn.ptr,
+            c"INSERT INTO chunks_meta (rowid, source, path, heading) VALUES (last_insert_rowid(), ?1, ?2, ?3)",
+        )?;
 
-        for (source, fpath) in sources {
+        for (source, fpath) in work {
             let key = fpath.to_string_lossy().into_owned();
-            seen.insert(key.clone());
             let Ok(meta) = std::fs::metadata(&fpath) else { continue };
             let mtime_ns = file_mtime_ns(&meta);
             let size = meta.len() as i64;
@@ -620,7 +724,7 @@ fn sync_inner(
                 continue;
             }
             if source == "tasks" {
-                if !index_tasks_file(api, conn.ptr, insert_stmt.ptr, &fpath)? {
+                if !index_tasks_file(api, conn.ptr, insert_stmt.ptr, meta_stmt.ptr, &fpath)? {
                     continue;
                 }
             } else {
@@ -632,6 +736,7 @@ fn sync_inner(
                         api,
                         conn.ptr,
                         insert_stmt.ptr,
+                        meta_stmt.ptr,
                         Row {
                             source,
                             path: &key,
@@ -662,7 +767,7 @@ fn sync_inner(
             }
         }
 
-        stats.events_indexed = index_events(api, conn.ptr, insert_stmt.ptr, state_dir)?;
+        stats.events_indexed = index_events(api, conn.ptr, insert_stmt.ptr, meta_stmt.ptr, state_dir)?;
         Ok(())
     })();
 
@@ -1112,7 +1217,7 @@ mod markdown_index {
 
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::UNIX_EPOCH;
 
     use serde::Serialize;
@@ -1185,7 +1290,7 @@ mod markdown_index {
     struct CachedFile {
         mtime_nanos: u128,
         len: u64,
-        sections: Vec<Section>,
+        sections: Vec<Arc<Section>>,
     }
 
     type ExtraFiles = Box<dyn Fn() -> Vec<(PathBuf, String)> + Send + Sync>;
@@ -1256,6 +1361,7 @@ mod markdown_index {
             let now_secs = crate::util::now();
             let mut scored: Vec<(f64, f64, &Section)> = Vec::new();
             for s in &sections {
+                let s = s.as_ref();
                 if let Some(ref pfx) = prefix
                     && !s.path.to_lowercase().starts_with(pfx)
                 {
@@ -1379,7 +1485,7 @@ mod markdown_index {
             out
         }
 
-        fn load_sections(&self, files: &[(PathBuf, String)]) -> Vec<Section> {
+        fn load_sections(&self, files: &[(PathBuf, String)]) -> Vec<Arc<Section>> {
             let live: HashSet<&PathBuf> = files.iter().map(|(p, _)| p).collect();
             let mut cache = self.cache.lock().unwrap();
             cache.retain(|p, _| live.contains(p));
@@ -1401,7 +1507,8 @@ mod markdown_index {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(path) else { continue };
-                let sections = split_markdown(rel, &text, mtime_secs);
+                let sections: Vec<Arc<Section>> =
+                    split_markdown(rel, &text, mtime_secs).into_iter().map(Arc::new).collect();
                 all.extend(sections.iter().cloned());
                 cache.insert(path.clone(), CachedFile { mtime_nanos, len, sections });
             }
