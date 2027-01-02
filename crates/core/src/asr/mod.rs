@@ -140,13 +140,38 @@ pub struct Asr {
     dict: Mutex<Option<(Arc<Dict>, Instant)>>,
     repos: Mutex<HashMap<(PathBuf, String), Vec<String>>>,
     sent: Mutex<()>,
+    clean_cache: Mutex<CleanCache>,
+}
+
+type FileStamp = (u128, u64);
+type FixList = Arc<Vec<(regex::Regex, String)>>;
+type AutoList = Arc<Vec<String>>;
+
+#[derive(Default)]
+struct CleanCache {
+    fixes: Option<(Option<FileStamp>, FixList)>,
+    auto: Option<(Option<FileStamp>, AutoList)>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Some((mtime, meta.len()))
 }
 
 impl Asr {
     pub fn new(cfg: Config, state: &Path) -> Arc<Asr> {
         let dir = state.join("asr");
         let _ = std::fs::create_dir_all(&dir);
-        Arc::new(Asr { dict: Mutex::new(None), cfg, dir, repos: Mutex::default(), sent: Mutex::default() })
+        Arc::new(Asr {
+            dict: Mutex::new(None),
+            cfg,
+            dir,
+            repos: Mutex::default(),
+            sent: Mutex::default(),
+            clean_cache: Mutex::default(),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -181,12 +206,14 @@ impl Asr {
 
     /// Opens a live streaming Gemini transcription session biased with this request's ranked vocabulary.
     pub async fn live_session(
-        &self,
+        self: &Arc<Self>,
         ctx: &Context,
         languages: &[String],
     ) -> Result<(google::LiveSession, Vec<String>, Tagged), String> {
         let api_key = self.google_key().ok_or_else(|| "no Google API key ([asr] google_key_file)".to_string())?;
-        let (list, _) = self.list(ctx);
+        let (me, ctx2) = (self.clone(), ctx.clone());
+        let (list, _) =
+            tokio::task::spawn_blocking(move || me.list(&ctx2)).await.map_err(|e| format!("asr vocabulary: {e}"))?;
         let terms: Vec<String> = list.iter().map(|(w, _)| w.clone()).collect();
         let langs = if languages.is_empty() {
             let l = ctx.language.as_deref().unwrap_or(&self.cfg.language);
@@ -260,7 +287,7 @@ impl Asr {
             }
         }
         here.extend(rare(s.draft, std::slice::from_ref(&ctx.draft)));
-        let auto = if s.auto { vocab::read_lines(&self.dir.join("words-auto.txt")) } else { vec![] };
+        let auto = if s.auto { self.auto_words().as_ref().clone() } else { vec![] };
         let list = vocab::merge(
             vec![("pin", pins), ("chat", chat), ("names", names), ("board", board), ("window", here), ("auto", auto)],
             &self.cfg.deny,
@@ -345,10 +372,12 @@ impl Asr {
 
     /// Transcribe a 16 kHz mono s16 WAV. Tries direct Google Gemini Live when configured, falling back to OpenRouter.
     /// The reply: {text, raw, fixed, model, ms, cost, terms}.
-    pub async fn transcribe(&self, wav: &[u8], ctx: &Context) -> Result<Value, String> {
+    pub async fn transcribe(self: &Arc<Self>, wav: &[u8], ctx: &Context) -> Result<Value, String> {
         let t0 = Instant::now();
         let secs = wav.len().saturating_sub(44) as f64 / 32000.0;
-        let (list, desc) = self.list(ctx);
+        let (me, ctx2) = (self.clone(), ctx.clone());
+        let (list, desc) =
+            tokio::task::spawn_blocking(move || me.list(&ctx2)).await.map_err(|e| format!("asr vocabulary: {e}"))?;
         let terms: Vec<String> = list.iter().map(|(w, _)| w.clone()).collect();
         let mut errors = vec![];
         let mut got: Option<(String, String, Value, bool)> = None;
@@ -413,7 +442,12 @@ impl Asr {
             return Err(if errors.is_empty() { "no ASR key configured".into() } else { errors.join("; ") });
         };
         let ms = t0.elapsed().as_millis() as u64;
-        Ok(self.finalize_text(&raw, &terms, &list, &desc, ctx, &model, secs, ms, cost, with_list))
+        let (me, ctx2) = (self.clone(), ctx.clone());
+        tokio::task::spawn_blocking(move || {
+            me.finalize_text(&raw, &terms, &list, &desc, &ctx2, &model, secs, ms, cost, with_list)
+        })
+        .await
+        .map_err(|e| format!("asr finalize: {e}"))
     }
 
     /// Runs a raw transcript through noise filtering, the fixes table and constrained fixer, logs misses and sent terms.
@@ -466,11 +500,44 @@ impl Asr {
 
     /// After the model: the fixes table, then the fixer with this request's terms.
     pub fn clean(&self, raw: &str, terms: &[String]) -> fix::Fixed {
-        let fixed = fix::apply_fixes(raw, &fix::load_fixes(&self.dir.join("fixes")));
-        let auto = vocab::read_lines(&self.dir.join("words-auto.txt"));
-        let mut f = fix::fix(&self.dict(), &fixed, terms, &auto);
+        let fixes = self.fixes();
+        let fixed = fix::apply_fixes(raw, fixes.as_slice());
+        let auto = self.auto_words();
+        let mut f = fix::fix(&self.dict(), &fixed, terms, auto.as_slice());
         f.text = fix::capital(&f.text, terms);
         f
+    }
+
+    fn fixes(&self) -> FixList {
+        let path = self.dir.join("fixes");
+        let stamp = file_stamp(&path);
+        {
+            let cache = self.clean_cache.lock().unwrap();
+            if let Some((s, v)) = &cache.fixes
+                && *s == stamp
+            {
+                return v.clone();
+            }
+        }
+        let loaded = Arc::new(fix::load_fixes(&path));
+        self.clean_cache.lock().unwrap().fixes = Some((stamp, loaded.clone()));
+        loaded
+    }
+
+    fn auto_words(&self) -> AutoList {
+        let path = self.dir.join("words-auto.txt");
+        let stamp = file_stamp(&path);
+        {
+            let cache = self.clean_cache.lock().unwrap();
+            if let Some((s, v)) = &cache.auto
+                && *s == stamp
+            {
+                return v.clone();
+            }
+        }
+        let loaded = Arc::new(vocab::read_lines(&path));
+        self.clean_cache.lock().unwrap().auto = Some((stamp, loaded.clone()));
+        loaded
     }
 
     fn miss(&self, text: &str, found: &[String]) {
