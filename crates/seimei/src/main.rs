@@ -17,12 +17,14 @@ struct MallocConf(*const std::ffi::c_char);
 // SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
 unsafe impl Sync for MallocConf {}
 
-/// Keep jemalloc to one arena, no per-thread tcache, immediate dirty decay, no muzzy pages, no THP and no background threads.
+/// Keep jemalloc to one arena with a bounded small-size tcache, 2s dirty decay, no muzzy pages, no THP and no background threads.
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-static MALLOC_CONF: MallocConf =
-    MallocConf(c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr());
+static MALLOC_CONF: MallocConf = MallocConf(
+    c"narenas:1,dirty_decay_ms:2000,muzzy_decay_ms:0,tcache:true,tcache_max:4096,thp:never,background_thread:false"
+        .as_ptr(),
+);
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -755,6 +757,7 @@ mod alloc_tests {
         let dirty: isize = read_opt(c"opt.dirty_decay_ms");
         let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
         let tcache: bool = read_opt(c"opt.tcache");
+        let tcache_max: libc::size_t = read_opt(c"opt.tcache_max");
         let bg: bool = read_opt(c"opt.background_thread");
         let thp_ptr: *const c_char = {
             let mut p: *const c_char = std::ptr::null();
@@ -773,9 +776,10 @@ mod alloc_tests {
         };
         let thp = unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap();
         assert_eq!(narenas, 1);
-        assert_eq!(dirty, 0);
+        assert_eq!(dirty, 2000);
         assert_eq!(muzzy, 0);
-        assert!(!tcache);
+        assert!(tcache);
+        assert_eq!(tcache_max, 4096);
         assert_eq!(thp, "never");
         assert!(!bg);
         let purge_rc = unsafe {
