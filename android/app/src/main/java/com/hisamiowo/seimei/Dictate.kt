@@ -293,7 +293,7 @@ private fun RecordingRow(d: Dictation) {
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(d::drop, Modifier.size(48.dp)) { Icon(Icons.close, "Discard recording", Modifier.size(18.dp), tint = x.text3) }
         Canvas(Modifier.weight(1f).height(32.dp)) {
-            val ls = d.levels
+            val ls = d.levelsNow()
             if (ls.isEmpty()) return@Canvas
             val barW = 3.dp.toPx()
             val gap = 3.dp.toPx()

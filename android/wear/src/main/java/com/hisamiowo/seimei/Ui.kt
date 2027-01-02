@@ -23,12 +23,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -171,25 +167,6 @@ fun Ico(v: ImageVector, size: Dp = 16.dp, tint: Color = LocalT.current.text2, de
 /** A row's corners in a segmented group: big outer ones on the group's ends, small ones between the rows. */
 fun segment(i: Int, n: Int, outer: Dp = 16.dp, inner: Dp = 4.dp): Shape =
     RoundedCornerShape(if (i == 0) outer else inner, if (i == 0) outer else inner, if (i == n - 1) outer else inner, if (i == n - 1) outer else inner)
-
-/** Fades the top [top] and bottom [bottom] of a scrolling list into the background. */
-fun Modifier.fadeEdges(top: Dp, bottom: Dp = 0.dp) = this
-    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-    .drawWithCache {
-        val h = size.height
-        val topBrush = if (top > 0.dp && h > 0f) {
-            Brush.verticalGradient(0f to Color.Transparent, top.toPx() / 2 / h to Color.Transparent, top.toPx() / h to Color.Black)
-        } else null
-        val bottomBrush = if (bottom > 0.dp && h > 0f) {
-            Brush.verticalGradient(1f - bottom.toPx() / h to Color.Black, 1f - bottom.toPx() / 2 / h to Color.Transparent, 1f to Color.Transparent)
-        } else null
-        onDrawWithContent {
-            drawContent()
-            // The outer half of each edge is gone, the inner half ramps in: rows under the clock or the usage arc stay unread.
-            if (topBrush != null) drawRect(topBrush, blendMode = BlendMode.DstIn)
-            if (bottomBrush != null) drawRect(bottomBrush, blendMode = BlendMode.DstIn)
-        }
-    }
 
 /** Turns the crown or bezel into scrolling for [state]; the list takes the focus once shown. */
 @Composable

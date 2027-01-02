@@ -141,7 +141,11 @@ class Barge(echo: Double = ECHO_START) {
 
 /** What was queued to play, as start, end and dBFS on a clock in seconds: the echo check and the mic gate read it. */
 class Playlog {
-    private val played = ArrayDeque<DoubleArray>()
+    private val starts = DoubleArray(CAP)
+    private val ends = DoubleArray(CAP)
+    private val dbs = DoubleArray(CAP)
+    private var head = 0
+    private var count = 0
     /** When what is queued ends; 0 after a cut. */
     var until = 0.0
         private set
@@ -150,15 +154,30 @@ class Playlog {
     fun push(seconds: Double, db: Double, now: Double): Double {
         val at = max(now, until)
         until = at + seconds
-        played.addLast(doubleArrayOf(at, until, db))
+        if (count == CAP) {
+            head = (head + 1) % CAP
+            count--
+        }
+        val i = (head + count) % CAP
+        starts[i] = at
+        ends[i] = until
+        dbs[i] = db
+        count++
         return at
     }
 
     /** The loudest sound that played within [Voice.ECHO_S], or null when nothing did. */
     fun level(now: Double): Double? {
-        while (played.isNotEmpty() && played.first()[1] < now - Voice.ECHO_S) played.removeFirst()
+        val cutoff = now - Voice.ECHO_S
+        while (count > 0 && ends[head] < cutoff) {
+            head = (head + 1) % CAP
+            count--
+        }
         var db: Double? = null
-        for (p in played) if (p[0] <= now) db = max(db ?: Double.NEGATIVE_INFINITY, p[2])
+        for (k in 0 until count) {
+            val i = (head + k) % CAP
+            if (starts[i] <= now) db = max(db ?: Double.NEGATIVE_INFINITY, dbs[i])
+        }
         return db
     }
 
@@ -169,6 +188,10 @@ class Playlog {
 
     /** Everything queued stops now; returns the seconds that will not play. */
     fun cut(now: Double): Double = max(0.0, until - now).also { until = 0.0 }
+
+    private companion object {
+        const val CAP = 64
+    }
 }
 
 /**

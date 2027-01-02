@@ -15,9 +15,11 @@ val ACTIVE = setOf("running", "starting", "asking")
 val PEACH: Color @Composable get() = LocalTokens.current.warn
 val MAUVE: Color @Composable get() = LocalTokens.current.primary
 
+private val FMT_DAY_MONTH = DateTimeFormatter.ofPattern("d MMM")
+
 /** "at 10:28 PM" today, "on 18 Oct at 10:28 PM" another day. */
 fun atTime(t: Double): String =
-    if (dayOf(t) == LocalDate.now()) "at ${clock(t)}" else "on ${dayOf(t).format(DateTimeFormatter.ofPattern("d MMM"))} at ${clock(t)}"
+    if (dayOf(t) == LocalDate.now()) "at ${clock(t)}" else "on ${dayOf(t).format(FMT_DAY_MONTH)} at ${clock(t)}"
 
 fun stateText(w: JSONObject): String {
     val at = atTime(w.optDouble("updated", 0.0))
@@ -69,7 +71,7 @@ fun short(t: Double): String {
 
 /** A clock time today, a date before that. */
 fun whenText(t: Double): String =
-    if (dayOf(t) == LocalDate.now()) clock(t) else dayOf(t).format(DateTimeFormatter.ofPattern("d MMM"))
+    if (dayOf(t) == LocalDate.now()) clock(t) else dayOf(t).format(FMT_DAY_MONTH)
 
 /** The theme's project colors; a project keeps its place in the list everywhere (the same hash as the web page). */
 @Composable

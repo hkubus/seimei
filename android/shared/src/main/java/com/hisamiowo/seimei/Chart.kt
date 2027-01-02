@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.runtime.Immutable
 import java.math.BigDecimal
 import java.math.MathContext
 import java.math.RoundingMode
@@ -47,10 +48,12 @@ data class MeterRow(val label: String, val value: Double, val max: Double, val w
 }
 
 /** A chart a reply holds, as web/chart.js draws it. */
+@Immutable
 sealed interface Chart {
     val title: String?
 
     /** A line, or bars: one value per x label in each series. */
+    @Immutable
     data class Columns(
         override val title: String?, val bar: Boolean, val unit: String?, val x: List<String>, val series: List<Series>,
         val stacked: Boolean, val horizontal: Boolean, val refs: List<Ref>,
@@ -59,6 +62,7 @@ sealed interface Chart {
         val names get() = series.mapIndexed { i, s -> s.name?.takeIf { it.isNotEmpty() } ?: "Series ${i + 1}" }
     }
 
+    @Immutable
     data class Scatter(
         override val title: String?, val xName: String?, val xUnit: String?, val yName: String?, val yUnit: String?, val series: List<DotSeries>,
     ) : Chart {
@@ -68,16 +72,21 @@ sealed interface Chart {
             series.flatMapIndexed { si, d -> d.points.map { it to si } }.sortedWith(compareBy({ it.first.x }, { it.first.y }))
     }
 
+    @Immutable
     data class Meter(override val title: String?, val unit: String?, val rows: List<MeterRow>) : Chart
 
     /** A span from low to high a row, such as a price across shops, with a mark inside it where it has one. */
+    @Immutable
     data class Range(override val title: String?, val unit: String?, val markName: String, val rows: List<Row>) : Chart {
+        @Immutable
         data class Row(val label: String, val low: Double, val high: Double, val mark: Double?)
         val marked get() = rows.any { it.mark != null }
     }
 
     /** Options against criteria, a value in each cell (null where unknown), each column shaded from its worst to its best. */
+    @Immutable
     data class Matrix(override val title: String?, val rows: List<String>, val columns: List<Criterion>, val values: List<List<Double?>>) : Chart {
+        @Immutable
         data class Criterion(val name: String, val unit: String?, val lowIsBetter: Boolean)
 
         /** A cell's place from its column's worst (0) to its best (1); null where the column has nothing to tell apart. */
@@ -94,8 +103,10 @@ sealed interface Chart {
     }
 
     /** Dated events, or spans with an end, in time order; [lanes] split them into rows, "" for none. */
+    @Immutable
     data class Timeline(override val title: String?, val events: List<Event>, val lanes: List<String>) : Chart {
         /** [first] and [last] are the days it covers, as epoch days. */
+        @Immutable
         data class Event(val label: String, val date: String, val end: String?, val lane: String, val first: Long, val last: Long) {
             val dates get() = if (end != null) "${dateText(date)} – ${dateText(end)}" else dateText(date)
         }
@@ -103,19 +114,25 @@ sealed interface Chart {
     }
 
     /** A value a day as a grid of weeks, the days in order. */
+    @Immutable
     data class Calendar(override val title: String?, val unit: String?, val days: List<Day>) : Chart {
         /** [day] is the epoch day. */
+        @Immutable
         data class Day(val date: String, val day: Long, val value: Double)
     }
 
     /** Parts of a whole as boxes sized by value, largest first. */
+    @Immutable
     data class Treemap(override val title: String?, val unit: String?, val items: List<Item>) : Chart {
+        @Immutable
         data class Item(val label: String, val value: Double)
     }
 
     /** Two to four things side by side, a row per property, in words. */
+    @Immutable
     data class Compare(override val title: String?, val columns: List<String>, val rows: List<Row>) : Chart {
         /** [best] is the column that wins the row. */
+        @Immutable
         data class Row(val label: String, val values: List<String?>, val best: Int?) {
             /** The same for each: it says nothing about which to pick. */
             val same get() = values.filterNotNull().let { k -> k.size > 1 && k.all { it == k[0] } }

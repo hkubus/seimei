@@ -353,6 +353,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
     private fun playback() {
         val t = track ?: return
         val pend = ArrayDeque<Chunk>()
+        var pendFrames = 0
         var g = gen
         var off = 0
         var waiting = true
@@ -363,17 +364,21 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                     // A cut: what waits here belongs to the old reply; cut() flushed the track.
                     g = gen
                     pend.clear()
+                    pendFrames = 0
                     off = 0
                     waiting = true
                 }
-                var c = if (pend.isEmpty() || waiting) queue.poll(15, TimeUnit.MILLISECONDS) else queue.poll()
+                var c = if (pend.isEmpty() || waiting) queue.poll(FRAME_MS.toLong(), TimeUnit.MILLISECONDS) else queue.poll()
                 while (c != null) {
-                    if (c.gen == g) pend.addLast(c)
+                    if (c.gen == g) {
+                        pend.addLast(c)
+                        pendFrames += c.samples.size
+                    }
                     c = queue.poll()
                 }
                 val now = now()
                 if (waiting) {
-                    val queued = (pend.sumOf { it.samples.size } - off).toDouble() / Voice.RATE
+                    val queued = (pendFrames - off).toDouble() / Voice.RATE
                     if (!synchronized(lock) { jitter.ready(queued, now) }) {
                         fill(t, g)
                         continue
@@ -408,6 +413,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                     off += n
                     if (off == head.samples.size) {
                         pend.removeFirst()
+                        pendFrames -= head.samples.size
                         off = 0
                     }
                 }
@@ -417,7 +423,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
                     headTotal = headBase + h
                 }
                 if (full) {
-                    Thread.sleep(10)
+                    Thread.sleep(FRAME_MS.toLong())
                 } else if (pend.isEmpty() && g == gen) {
                     val dry = synchronized(trackLock) { head(t) >= partnerEnd }
                     if (dry) {
@@ -580,6 +586,7 @@ class VoiceCall(private val ctx: Context, private val api: Api, val speed: Doubl
 
     companion object {
         const val BARS = 26
+        private const val FRAME_MS = 20
         private val LABELS = mapOf("connecting" to "Connecting…", "listening" to "Listening", "speaking" to "Speaking", "reconnecting" to "Reconnecting…")
         /** The app's numbers go to the server log this often, and at hang-up. */
         const val STATS_S = 10

@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -8,26 +9,33 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /** One row of the chat, built from logged events (a port of the web page's Renderer). */
+@Immutable
 sealed interface Item {
     val key: String
 
+    @Immutable
     data class Day(override val key: String, val t: Double) : Item
     /** anchor: the message this one answers, when something sits between them.
      * reply: the event id that "Reply in chat" answers (a message of seimei's in the trajectory), 0 for none.
      * thread and threadName: the side thread a message of the user's came from.
      * sender: who wrote a user turn that is not the user's ("seimei" in a thread). offer: seimei offers to take this reply to a side thread. voiced: said in a voice call, the user's words or seimei's reply to them: a small wave marks it. */
+    @Immutable
     data class Msg(override val key: String, val role: String, val text: String, val images: List<String>, val t: Double,
                    val files: List<FileRef> = emptyList(), val anchor: Anchor? = null, val reply: Long = 0,
                    val thread: String = "", val threadName: String = "", val sender: String = "", val offer: Boolean = false,
                    val voiced: Boolean = false, val local: List<LocalRef> = emptyList(),
                    val fromWorker: String = "", val fromName: String = "", val peerHop: Int = 0, val peerCap: Int = 0) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
+    @Immutable
     data class Trig(override val key: String, val text: String) : Item
+    @Immutable
     data class Note(override val key: String, val text: String, val level: String, val n: Int = 1, val t: Double = 0.0) : Item
+    @Immutable
     data class Activity(override val key: String, val steps: List<ActivityStep>) : Item {
         /** Tool calls in this activity, in order. */
         val calls: List<Call> get() = steps.mapNotNull { (it as? ActivityStep.Tool)?.call }
     }
+    @Immutable
     data class Worker(
         override val key: String, val event: String, val name: String, val worker: String,
         val text: String, val model: String, val cwd: String, val effort: String = "",
@@ -39,6 +47,7 @@ sealed interface Item {
     /** A card: Approve/Deny from seimei's own tools and plugins, or (with options) a permission prompt of the agent's.
      * expires is 0 for a shikigami's permission card, which waits. done is the approval_done event once settled.
      * secret is set on a secret card, whose value goes in its own POST. */
+    @Immutable
     data class Approval(
         override val key: String, val aid: String, val who: String, val action: String, val target: String,
         val detail: String, val expires: Double, val outcome: String?,
@@ -51,21 +60,26 @@ sealed interface Item {
         val swarmId: String = "", val swarmTitle: String = "",
     ) : Item
     /** A swarm lifecycle or board event (swarm.rs): created, post, paused, stopped, done, closed. */
+    @Immutable
     data class Swarm(
         override val key: String, val event: String, val swarm: String, val title: String,
         val text: String = "", val from: String = "", val hop: Int = 0,
     ) : Item
     /** w and h: the picture's size from the server (0 when unknown), so its space is kept before it loads.
      * from and worker: the shikigami or session that showed it, empty for seimei's own. */
+    @Immutable
     data class Shown(override val key: String, val file: String, val caption: String, val w: Int = 0, val h: Int = 0,
         val from: String = "", val worker: String = "") : Item
     /** A file seimei, a shikigami or a session handed over to download. */
+    @Immutable
     data class Sent(override val key: String, val file: FileRef, val caption: String, val t: Double = 0.0,
         val from: String = "", val worker: String = "") : Item
     /** An interactive HTML or SVG artifact shown as a collapsed preview card. */
+    @Immutable
     data class Artifact(override val key: String, val artifact: ArtifactRef, val t: Double = 0.0,
         val from: String = "", val worker: String = "") : Item
     /** A peer-to-peer or shared-channel message hop between shikigami. */
+    @Immutable
     data class Hop(
         override val key: String, val from: String, val to: String, val text: String,
         val channel: String = "", val isChannel: Boolean = false,
@@ -553,9 +567,10 @@ fun noteText(ev: JSONObject): String {
 
 // The locale's short time, as the web page shows it ("6:13 PM" in English)
 
+private val FMT_CLOCK: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
+
 fun clock(t: Double): String =
-    DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
-        .format(Instant.ofEpochMilli((t * 1000).toLong()).atZone(ZoneId.systemDefault())).replace('\u202f', ' ')
+    FMT_CLOCK.format(Instant.ofEpochMilli((t * 1000).toLong()).atZone(ZoneId.systemDefault())).replace('\u202f', ' ')
 
 /** A timer's time: its clock today, the weekday and clock after. */
 fun due(t: Double): String {

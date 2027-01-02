@@ -14,7 +14,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.preferredFrameRate
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.buildAnnotatedString
@@ -87,6 +86,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -95,6 +95,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -127,9 +128,19 @@ import org.json.JSONObject
 
 /** Working standalone agents, and how many wait on the user. Swarm members and thread-owned workers count on their owners. */
 fun agentCounts(vm: Seimei): Pair<Int, Int> {
-    val all = (vm.workers.filter { it.swarmId() == null && it.str("owner_thread").isEmpty() }.map(::fromWorker) +
-        vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
-    return all.count { it.state == "work" } to all.count { it.state == "ask" }
+    var work = 0
+    var ask = 0
+    for (w in vm.workers) {
+        if (w.swarmId() != null || w.str("owner_thread").isNotEmpty() || w.optBoolean("archived")) continue
+        val st = w.str("state")
+        if (st == "asking") ask++ else if (st in ACTIVE) work++
+    }
+    for (s in vm.sessions) {
+        if (s.optBoolean("archived")) continue
+        if (s.optBoolean("question") || s.str("status") == "waiting") ask++
+        else if (s.str("status") == "busy") work++
+    }
+    return work to ask
 }
 
 private data class ThreadWorkerGroup(
@@ -523,14 +534,10 @@ fun segment(i: Int, n: Int, outer: Dp = 20.dp, inner: Dp = 4.dp): Shape =
     RoundedCornerShape(if (i == 0) outer else inner, if (i == 0) outer else inner, if (i == n - 1) outer else inner, if (i == n - 1) outer else inner)
 
 /** The user turned animations off (Remove animations, or animator duration scale 0): motion goes, states stay. */
+val LocalReducedMotion = staticCompositionLocalOf { false }
+
 @Composable
-fun reducedMotion(): Boolean {
-    val ctx = LocalContext.current
-    val state = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value
-    return remember(state) {
-        android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-    }
-}
+fun reducedMotion(): Boolean = LocalReducedMotion.current
 
 private val SPRING_K = floatArrayOf(0f, .103f, .3f, .506f, .684f, .817f, .907f, .962f, .994f, 1.009f, 1.014f, 1.014f, 1.012f, 1.008f, 1.006f, 1.003f, 1f)
 
@@ -804,7 +811,8 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     .collect { (moving, i, off) -> if (moving) follow = i == 0 && off < 160 }
             }
             val rows = pg.items.asReversed()
-            LaunchedEffect(pg.items.lastOrNull()?.key, pg.sent.size, pg.liveText.isNotEmpty(), pg.ask?.str("tool_id"), pg.live?.str("tool_id")) {
+            val liveActive by remember(pg) { derivedStateOf { pg.liveText.isNotEmpty() } }
+            LaunchedEffect(pg.items.lastOrNull()?.key, pg.sent.size, liveActive, pg.ask?.str("tool_id"), pg.live?.str("tool_id")) {
                 if (follow) {
                     list.scrollToItem(0)
                     follow = true
@@ -820,10 +828,10 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     if (pg.kind == "worker" && pg.row.str("state") == "asking" && pg.row.str("question").isNotEmpty()) item("wask") {
                         QuestionCard(vm, pg, JSONObject().put("text", pg.row.str("question")))
                     }
-                    if (pg.liveText.isNotEmpty()) item("live") { Md(pg.liveText, live = true) }
+                    if (liveActive) item("live") { Md(pg.liveText, live = true) }
                     items(pg.sent.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
                     items(rows, key = { it.key }, contentType = { it::class }) { Row(it, vm, pg.live) { f -> zoom = f } }
-                    if (rows.isEmpty() && pg.sent.isEmpty() && pg.liveText.isEmpty()) item("empty") { NotePill("Nothing yet", "") }
+                    if (rows.isEmpty() && pg.sent.isEmpty() && !liveActive) item("empty") { NotePill("Nothing yet", "") }
                 }
                 if (!follow) {
                     Row(

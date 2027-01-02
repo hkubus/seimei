@@ -165,11 +165,16 @@ fun Log(
     state: LazyListState, lift: Lift, modifier: Modifier = Modifier, room: Dp = 12.dp, bottom: Dp = 8.dp, active: Boolean = true,
     content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
 ) {
-    LazyColumn(
-        modifier.padding(top = LOG_TOP).fillMaxWidth(0.84f).fillMaxHeight().nestedScroll(lift).fadeEdges(17.dp).crown(state, reverse = true, active = active),
-        state = state, reverseLayout = true, verticalArrangement = Arrangement.spacedBy(6.dp),
-        contentPadding = PaddingValues(top = room, bottom = bottom), content = content,
-    )
+    val t = LocalT.current
+    val fade = remember(t.surface) { Brush.verticalGradient(0f to t.surface, .5f to t.surface, 1f to t.surface.copy(alpha = 0f)) }
+    Box(modifier.padding(top = LOG_TOP).fillMaxWidth(0.84f).fillMaxHeight()) {
+        LazyColumn(
+            Modifier.fillMaxSize().nestedScroll(lift).crown(state, reverse = true, active = active),
+            state = state, reverseLayout = true, verticalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(top = room, bottom = bottom), content = content,
+        )
+        Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(17.dp).background(fade))
+    }
 }
 
 @Composable
@@ -380,10 +385,11 @@ fun Composer(
         Modifier.fillMaxWidth(0.86f).heightIn(min = 48.dp).clip(shape).background(t.containerHigh)
             .let { if (recording) it.border(1.5.dp, t.primary, shape) else it },
     ) {
-        if (recording && d.results.isNotEmpty()) {
+        val preview = listOf(d.results.joinToString(" "), d.partial).filter { it.isNotEmpty() }.joinToString(" ")
+        if (recording && preview.isNotEmpty()) {
             // Live dictation preview sits cleanly above the field instead of overlapping existing text.
             T(
-                d.results.joinToString(" "),
+                preview,
                 Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp),
                 size = SMALL,
                 color = t.primary,
@@ -489,7 +495,7 @@ private fun RecordingRow(d: Dictation) {
     ) {
         PillAction("Discard recording", onClick = { d.drop() }) { Ico(Icons.close, 18.dp, t.text3) }
         Canvas(Modifier.weight(1f).height(20.dp)) {
-            val ls = d.levels
+            val ls = d.levelsNow()
             if (ls.isEmpty()) return@Canvas
             val start = (ls.size - 12).coerceAtLeast(0)
             val barW = 2.dp.toPx()

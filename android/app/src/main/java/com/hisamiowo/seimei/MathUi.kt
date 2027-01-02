@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -140,35 +141,37 @@ private fun MathExpr(
                 MathExpr(node.den, sub, color, bold, forceItalic, mono)
             }
         }
-        is MathNode.Sqrt -> Row(verticalAlignment = Alignment.CenterVertically) {
-            val deg = node.degree
-            if (deg != null) {
-                Box(Modifier.padding(bottom = (s * 0.55f).dp)) {
-                    MathExpr(deg, (s * 0.62f).coerceAtLeast(9f), color, bold, forceItalic, mono)
-                }
-            }
-            val strokeColor = color.copy(alpha = 0.9f)
-            Box(
-                Modifier
-                    .padding(horizontal = 2.dp)
-                    .drawBehind {
-                        val w = this.size.width
-                        val h = this.size.height
-                        val hookW = (s * 0.62f).dp.toPx().coerceAtMost(w * 0.45f)
-                        val stroke = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        val topY = 1.5.dp.toPx()
-                        val path = Path().apply {
-                            moveTo(0f, h * 0.58f)
-                            lineTo(hookW * 0.30f, h * 0.50f)
-                            lineTo(hookW * 0.58f, h - 1.dp.toPx())
-                            lineTo(hookW, topY)
-                            lineTo(w, topY)
-                        }
-                        drawPath(path, strokeColor, style = stroke)
+        is MathNode.Sqrt -> {
+            val path = remember { Path() }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val deg = node.degree
+                if (deg != null) {
+                    Box(Modifier.padding(bottom = (s * 0.55f).dp)) {
+                        MathExpr(deg, (s * 0.62f).coerceAtLeast(9f), color, bold, forceItalic, mono)
                     }
-                    .padding(start = (s * 0.72f).dp, top = 4.dp, end = 3.dp, bottom = 1.dp),
-            ) {
-                MathExpr(node.body, s, color, bold, forceItalic, mono)
+                }
+                val strokeColor = color.copy(alpha = 0.9f)
+                Box(
+                    Modifier
+                        .padding(horizontal = 2.dp)
+                        .drawBehind {
+                            val w = this.size.width
+                            val h = this.size.height
+                            val hookW = (s * 0.62f).dp.toPx().coerceAtMost(w * 0.45f)
+                            val stroke = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                            val topY = 1.5.dp.toPx()
+                            path.rewind()
+                            path.moveTo(0f, h * 0.58f)
+                            path.lineTo(hookW * 0.30f, h * 0.50f)
+                            path.lineTo(hookW * 0.58f, h - 1.dp.toPx())
+                            path.lineTo(hookW, topY)
+                            path.lineTo(w, topY)
+                            drawPath(path, strokeColor, style = stroke)
+                        }
+                        .padding(start = (s * 0.72f).dp, top = 4.dp, end = 3.dp, bottom = 1.dp),
+                ) {
+                    MathExpr(node.body, s, color, bold, forceItalic, mono)
+                }
             }
         }
         is MathNode.Script -> {
@@ -276,6 +279,7 @@ private fun StretchyDelim(sym: String, size: Float, color: Color) {
         else -> (size * 0.45f).dp.coerceIn(7.dp, 12.dp)
     }
     val strokeColor = color.copy(alpha = 0.9f)
+    val path = remember { Path() }
     if (sym !in STRETCHY_DELIMS) {
         Text(sym, color = color, fontSize = size.sp, fontFamily = FontFamily.Serif, softWrap = false)
         return
@@ -287,61 +291,85 @@ private fun StretchyDelim(sym: String, size: Float, color: Color) {
         val st = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
         val pad = sw
         when (sym) {
-            "(" -> drawPath(Path().apply {
-                moveTo(cw - pad, pad)
-                quadraticTo(pad, ch * 0.5f, cw - pad, ch - pad)
-            }, strokeColor, style = st)
-            ")" -> drawPath(Path().apply {
-                moveTo(pad, pad)
-                quadraticTo(cw - pad, ch * 0.5f, pad, ch - pad)
-            }, strokeColor, style = st)
-            "[" -> drawPath(Path().apply {
-                moveTo(cw - pad, pad)
-                lineTo(pad + 1f, pad)
-                lineTo(pad + 1f, ch - pad)
-                lineTo(cw - pad, ch - pad)
-            }, strokeColor, style = st)
-            "]" -> drawPath(Path().apply {
-                moveTo(pad, pad)
-                lineTo(cw - pad - 1f, pad)
-                lineTo(cw - pad - 1f, ch - pad)
-                lineTo(pad, ch - pad)
-            }, strokeColor, style = st)
-            "{" -> drawPath(Path().apply {
+            "(" -> {
+                path.rewind()
+                path.moveTo(cw - pad, pad)
+                path.quadraticTo(pad, ch * 0.5f, cw - pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            ")" -> {
+                path.rewind()
+                path.moveTo(pad, pad)
+                path.quadraticTo(cw - pad, ch * 0.5f, pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "[" -> {
+                path.rewind()
+                path.moveTo(cw - pad, pad)
+                path.lineTo(pad + 1f, pad)
+                path.lineTo(pad + 1f, ch - pad)
+                path.lineTo(cw - pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "]" -> {
+                path.rewind()
+                path.moveTo(pad, pad)
+                path.lineTo(cw - pad - 1f, pad)
+                path.lineTo(cw - pad - 1f, ch - pad)
+                path.lineTo(pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "{" -> {
+                path.rewind()
                 val mid = cw * 0.55f
-                moveTo(cw - pad, pad)
-                cubicTo(mid, pad, mid, ch * 0.45f, pad, ch * 0.5f)
-                cubicTo(mid, ch * 0.55f, mid, ch - pad, cw - pad, ch - pad)
-            }, strokeColor, style = st)
-            "}" -> drawPath(Path().apply {
+                path.moveTo(cw - pad, pad)
+                path.cubicTo(mid, pad, mid, ch * 0.45f, pad, ch * 0.5f)
+                path.cubicTo(mid, ch * 0.55f, mid, ch - pad, cw - pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "}" -> {
+                path.rewind()
                 val mid = cw * 0.45f
-                moveTo(pad, pad)
-                cubicTo(mid, pad, mid, ch * 0.45f, cw - pad, ch * 0.5f)
-                cubicTo(mid, ch * 0.55f, mid, ch - pad, pad, ch - pad)
-            }, strokeColor, style = st)
+                path.moveTo(pad, pad)
+                path.cubicTo(mid, pad, mid, ch * 0.45f, cw - pad, ch * 0.5f)
+                path.cubicTo(mid, ch * 0.55f, mid, ch - pad, pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
             "|" -> drawLine(strokeColor, Offset(cw * 0.5f, pad), Offset(cw * 0.5f, ch - pad), strokeWidth = sw)
             "‖" -> {
                 drawLine(strokeColor, Offset(cw * 0.30f, pad), Offset(cw * 0.30f, ch - pad), strokeWidth = sw)
                 drawLine(strokeColor, Offset(cw * 0.70f, pad), Offset(cw * 0.70f, ch - pad), strokeWidth = sw)
             }
-            "⟨" -> drawPath(Path().apply {
-                moveTo(cw - pad, pad); lineTo(pad, ch * 0.5f); lineTo(cw - pad, ch - pad)
-            }, strokeColor, style = st)
-            "⟩" -> drawPath(Path().apply {
-                moveTo(pad, pad); lineTo(cw - pad, ch * 0.5f); lineTo(pad, ch - pad)
-            }, strokeColor, style = st)
-            "⌊" -> drawPath(Path().apply {
-                moveTo(pad + 1f, pad); lineTo(pad + 1f, ch - pad); lineTo(cw - pad, ch - pad)
-            }, strokeColor, style = st)
-            "⌋" -> drawPath(Path().apply {
-                moveTo(cw - pad - 1f, pad); lineTo(cw - pad - 1f, ch - pad); lineTo(pad, ch - pad)
-            }, strokeColor, style = st)
-            "⌈" -> drawPath(Path().apply {
-                moveTo(cw - pad, pad); lineTo(pad + 1f, pad); lineTo(pad + 1f, ch - pad)
-            }, strokeColor, style = st)
-            "⌉" -> drawPath(Path().apply {
-                moveTo(pad, pad); lineTo(cw - pad - 1f, pad); lineTo(cw - pad - 1f, ch - pad)
-            }, strokeColor, style = st)
+            "⟨" -> {
+                path.rewind()
+                path.moveTo(cw - pad, pad); path.lineTo(pad, ch * 0.5f); path.lineTo(cw - pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "⟩" -> {
+                path.rewind()
+                path.moveTo(pad, pad); path.lineTo(cw - pad, ch * 0.5f); path.lineTo(pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "⌊" -> {
+                path.rewind()
+                path.moveTo(pad + 1f, pad); path.lineTo(pad + 1f, ch - pad); path.lineTo(cw - pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "⌋" -> {
+                path.rewind()
+                path.moveTo(cw - pad - 1f, pad); path.lineTo(cw - pad - 1f, ch - pad); path.lineTo(pad, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "⌈" -> {
+                path.rewind()
+                path.moveTo(cw - pad, pad); path.lineTo(pad + 1f, pad); path.lineTo(pad + 1f, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
+            "⌉" -> {
+                path.rewind()
+                path.moveTo(pad, pad); path.lineTo(cw - pad - 1f, pad); path.lineTo(cw - pad - 1f, ch - pad)
+                drawPath(path, strokeColor, style = st)
+            }
         }
     }
 }

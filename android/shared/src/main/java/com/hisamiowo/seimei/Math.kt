@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -12,19 +13,33 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.TextUnitType
 
 /** Parsed TeX math AST shared between inline AnnotatedString rendering and 2D Compose display layout. */
+@Immutable
 sealed interface MathNode {
+    @Immutable
     data class Row(val items: List<MathNode>) : MathNode
+    @Immutable
     data class Ident(val text: String, val italic: Boolean = true) : MathNode
+    @Immutable
     data class Num(val text: String) : MathNode
+    @Immutable
     data class Op(val text: String, val large: Boolean = false, val limits: Boolean = false, val spaced: Boolean = false) : MathNode
+    @Immutable
     data class Text(val text: String) : MathNode
+    @Immutable
     data class Space(val em: Float) : MathNode
+    @Immutable
     data class Frac(val num: MathNode, val den: MathNode, val bar: Boolean = true) : MathNode
+    @Immutable
     data class Sqrt(val body: MathNode, val degree: MathNode? = null) : MathNode
+    @Immutable
     data class Script(val base: MathNode, val sub: MathNode? = null, val sup: MathNode? = null, val underOver: Boolean = false) : MathNode
+    @Immutable
     data class Delim(val left: String, val body: MathNode, val right: String) : MathNode
+    @Immutable
     data class Accent(val body: MathNode, val mark: String, val under: Boolean = false) : MathNode
+    @Immutable
     data class Styled(val body: MathNode, val bold: Boolean = false, val italic: Boolean = false, val mono: Boolean = false) : MathNode
+    @Immutable
     data class Matrix(val rows: List<List<MathNode>>, val left: String = "", val right: String = "") : MathNode
 }
 

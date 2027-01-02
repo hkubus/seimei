@@ -168,6 +168,9 @@ class Page(val kind: String, id: String) {
         internal set
     var last = 0L
         internal set
+    internal val liveBuf = StringBuilder()
+    internal var liveFlush: Job? = null
+    internal var lastLiveFlush = 0L
     internal var next: Long? = null
     internal var gapAt = 0L
     internal var poll: Job? = null
@@ -319,9 +322,23 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         var busy = false
         var harness = ""
         var live = ""
+        val liveBuf = StringBuilder()
         var liveLane = "c"
         var liveRe = 0L
         val pending = ArrayList<Pending>()
+
+        fun liveIsEmpty() = live.isEmpty() && liveBuf.isEmpty()
+        fun appendLive(text: String) { liveBuf.append(text) }
+        fun flushLive() {
+            if (liveBuf.isEmpty()) return
+            live += liveBuf.toString()
+            liveBuf.setLength(0)
+        }
+        fun clearLive() {
+            liveBuf.setLength(0)
+            if (live.isNotEmpty()) live = ""
+            liveRe = 0L
+        }
 
         fun rebuildCache() {
             val asks = Asks()
@@ -405,6 +422,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected open fun onThreadsTaken(moved: Boolean) {}
     protected open fun onThreadViewed(pg: Page) {}
     protected open fun onPageClosed() {}
+    protected open fun onChatTrimmed(firstId: Long) {}
 
     protected fun launchIo(block: suspend () -> Unit) {
         viewModelScope.launch {
@@ -640,7 +658,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         chatSave?.cancel()
         chatDirty = false
         clearLive()
-        page?.let { it.poll?.cancel(); it.save?.cancel() }
+        page?.let { clearPageLive(it); it.poll?.cancel(); it.save?.cancel() }
         page = null
         opening++
         activeThreadId = null
@@ -685,6 +703,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 c.harness = row.str("harness")
             }
         }
+        next.flushLive()
         events = next.events
         chat = next.chat
         trailChat = next.trailChat
@@ -710,8 +729,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         cache.busy = ev.optBoolean("busy")
         cache.harness = ev.optString("harness")
         if (!cache.busy) {
-            cache.live = ""
-            cache.liveRe = 0L
+            cache.clearLive()
         }
     }
 
@@ -721,8 +739,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         if (id > 0) cache.lastId = id
         val type = ev.str("type")
         if (type == "assistant") {
-            cache.live = ""
-            cache.liveRe = 0L
+            cache.clearLive()
         }
         if (type == "user" && ev.str("cid").isNotEmpty()) cache.pending.removeAll { it.cid == ev.str("cid") }
         cache.events.add(ev)
@@ -763,6 +780,37 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         deltaRe = 0L
         liveRe = 0L
         if (live.isNotEmpty()) live = ""
+    }
+
+    private fun clearPageLive(pg: Page) {
+        pg.liveFlush?.cancel()
+        pg.liveFlush = null
+        pg.liveBuf.setLength(0)
+        pg.lastLiveFlush = 0L
+        if (pg.liveText.isNotEmpty()) pg.liveText = ""
+    }
+
+    private fun flushPageLive(pg: Page) {
+        pg.liveFlush?.cancel()
+        pg.liveFlush = null
+        if (pg.liveBuf.isEmpty()) return
+        pg.liveText += pg.liveBuf.toString()
+        pg.liveBuf.setLength(0)
+        pg.lastLiveFlush = System.currentTimeMillis()
+    }
+
+    private fun appendPageLive(pg: Page, delta: String) {
+        if (delta.isEmpty()) return
+        pg.liveBuf.append(delta)
+        val elapsed = System.currentTimeMillis() - pg.lastLiveFlush
+        if (elapsed >= policy.deltaCoalesceMs) {
+            flushPageLive(pg)
+        } else if (pg.liveFlush?.isActive != true) {
+            pg.liveFlush = viewModelScope.launch {
+                delay(policy.deltaCoalesceMs - elapsed)
+                flushPageLive(pg)
+            }
+        }
     }
 
     /** Placement of the streaming live bubble in a reversed list (`items.asReversed()`). */
@@ -822,6 +870,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         if (trimmed) {
             events = ArrayList(events.takeLast(Store.CHAT_KEEP))
             rebuild()
+            onChatTrimmed(events.firstOrNull()?.optLong("id") ?: 0L)
         } else {
             route(ev)
             if (!deferPublish) publish()
@@ -891,11 +940,11 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 else {
                     val text = ev.str("text")
                     if (text.isNotEmpty()) {
-                        if (mainCache.live.isEmpty()) {
+                        if (mainCache.liveIsEmpty()) {
                             mainCache.liveLane = if (ev.str("lane") == "t") "t" else "c"
                             mainCache.liveRe = ev.optLong("re")
                         }
-                        mainCache.live += text
+                        mainCache.appendLive(text)
                     }
                 }
             }
@@ -926,11 +975,11 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     val text = ev.str("text")
                     if (text.isNotEmpty()) {
                         val c = threadCaches[wid]!!
-                        if (c.live.isEmpty()) {
+                        if (c.liveIsEmpty()) {
                             c.liveLane = if (ev.str("lane") == "t") "t" else "c"
                             c.liveRe = ev.optLong("re")
                         }
-                        c.live += text
+                        c.appendLive(text)
                     }
                 } else {
                     workerDelta(ev)
@@ -953,7 +1002,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         page?.takeIf { it.kind == "worker" }?.let { pg ->
             list.firstOrNull { it.str("id") == pg.id }?.let {
                 pg.row = pg.row.merged(it)
-                if (pg.row.str("state") !in setOf("starting", "running", "asking")) pg.liveText = ""
+                if (pg.row.str("state") !in setOf("starting", "running", "asking")) clearPageLive(pg)
             }
         }
         onWorkersTaken()
@@ -979,7 +1028,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         page?.takeIf { it.kind == "thread" && it.id.isNotEmpty() }?.let { pg ->
             threads.firstOrNull { it.str("id") == pg.id }?.let {
                 pg.row = pg.row.merged(it)
-                if (pg.row.str("state") !in setOf("starting", "running", "asking")) pg.liveText = ""
+                if (pg.row.str("state") !in setOf("starting", "running", "asking")) clearPageLive(pg)
             }
         }
         onThreadsTaken(moved)
@@ -1189,7 +1238,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     private fun workerDelta(ev: JSONObject) {
         val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == ev.str("worker") } ?: return
         val delta = ev.str("text")
-        if (delta.isNotEmpty()) pg.liveText += delta
+        appendPageLive(pg, delta)
     }
 
     private fun workerEvent(ev: JSONObject) {
@@ -1202,7 +1251,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == wid } ?: return
         val prev = pg.last
         val id = if (e.opt("id") is Number) e.getLong("id") else null
-        if (e.str("type") in setOf("assistant", "tool", "update", "system", "approval")) pg.liveText = ""
+        if (e.str("type") in setOf("assistant", "tool", "update", "system", "approval")) clearPageLive(pg)
         val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
         if (pg.take(listOf(e), reset = false)) { pg.dirty = true; savePage(pg) }
         if (pg.kind == "thread") onThreadViewed(pg)
@@ -1213,7 +1262,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         opening++
         openingTargetId = null
         openingBuffer.clear()
-        page?.poll?.cancel()
+        page?.let { clearPageLive(it); it.poll?.cancel() }
         page = null
         onPageClosed()
     }

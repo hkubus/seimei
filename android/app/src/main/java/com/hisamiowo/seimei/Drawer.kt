@@ -97,13 +97,13 @@ import org.json.JSONObject
 private const val RECENT_AGENTS = 6
 
 /** Total waiting items shown on the menu badge: thread pending cards/unreads, standalone asking agents, and Main unread messages. */
-fun drawerNewsCount(vm: Seimei): Int {
+fun drawerNewsCount(vm: Seimei, asking: Int = agentCounts(vm).second): Int {
     val viewingThread = if (vm.tab == "chat" && vm.page == null && vm.foreground) vm.activeThreadId else null
     val threadAlerts = vm.threads.filter { !it.optBoolean("archived") && it.str("id") != viewingThread }.sumOf {
         val cards = maxOf(0, it.optInt("pending_cards"))
         if (cards > 0) cards else maxOf(0, it.optInt("unread"))
     }
-    return threadAlerts + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
+    return threadAlerts + asking + if (!vm.chatInView) vm.unread else 0
 }
 
 /** Open threads ordered pinned-first, then newest updated/created. */

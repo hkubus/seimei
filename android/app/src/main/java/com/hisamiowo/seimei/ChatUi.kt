@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import android.util.LruCache
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
@@ -847,92 +848,106 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
 
 // ---------- markdown ----------
 
+private data class MarkdownKey(val src: String, val link: Long, val codeBg: Long)
+private val markdownBlocks = LruCache<MarkdownKey, List<Block>>(64)
+
 @Composable
 fun Md(src: String, size: Int = 16, color: Color = MaterialTheme.colorScheme.onSurface, select: Boolean = true, live: Boolean = false) {
     val colors = MdColors(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceContainerHigh)
     // [live] is a reply still streaming: a chart block not closed yet waits as an empty frame.
     val stream = remember(colors) { MdStream(Markdown(colors)) }
-    val blocks = remember(src, stream, live) { stream.parse(src, live) }
+    val blocks = remember(src, colors, stream, live) {
+        if (live) stream.parse(src, true)
+        else {
+            val key = MarkdownKey(src, colors.link.value.toLong(), colors.codeBg.value.toLong())
+            markdownBlocks.get(key) ?: stream.parse(src, false).also { markdownBlocks.put(key, it) }
+        }
+    }
     if (select) SelectionContainer { Blocks(blocks, size, color) } else Blocks(blocks, size, color)
 }
 
 @Composable
 fun Blocks(blocks: List<Block>, size: Int, color: Color) {
     Column(verticalArrangement = Arrangement.spacedBy((size * 0.6f).dp)) {
-        for (b in blocks) when (b) {
-            is Block.Para -> Text(b.text, fontSize = size.sp, lineHeight = (size * 1.5f).sp, color = color, modifier = Modifier.clipMaths(b.text))
+        for (b in blocks) BlockView(b, size, color)
+    }
+}
+
+@Composable
+private fun BlockView(b: Block, size: Int, color: Color) {
+    when (b) {
+        is Block.Para -> Text(b.text, fontSize = size.sp, lineHeight = (size * 1.5f).sp, color = color, modifier = Modifier.clipMaths(b.text))
             // ### and below at the text's own size ("Plan" at 16 / 600 / 24)
-            is Block.Heading -> Text(b.text, fontSize = (when (b.level) { 1 -> size + 4; 2 -> size + 2; else -> size }).sp,
-                lineHeight = (size * 1.5f).sp, fontWeight = FontWeight.SemiBold, color = color, modifier = Modifier.padding(top = 6.dp).clipMaths(b.text))
-            is Block.Code -> {
-                val clip = LocalClipboard.current
-                val scope = rememberCoroutineScope()
-                val vm = LocalSeimei.current
-                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)) {
-                    Text(
-                        b.text, fontFamily = FontFamily.Monospace, fontSize = (size - 2).sp, lineHeight = ((size - 2) * 1.55f).sp,
-                        color = color, softWrap = false,
-                        modifier = Modifier.fillMaxWidth().sideScroll(rememberScrollState())
-                            .padding(start = 12.dp, end = 48.dp, top = 10.dp, bottom = 10.dp),
-                    )
-                    Box(Modifier.align(Alignment.TopEnd).padding(4.dp).clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f))) {
-                        IconButton({
-                            scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
-                            vm?.snack = "Copied code"
-                        }, Modifier.size(48.dp)) {
-                            Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+        is Block.Heading -> Text(b.text, fontSize = (when (b.level) { 1 -> size + 4; 2 -> size + 2; else -> size }).sp,
+            lineHeight = (size * 1.5f).sp, fontWeight = FontWeight.SemiBold, color = color, modifier = Modifier.padding(top = 6.dp).clipMaths(b.text))
+        is Block.Code -> {
+            val clip = LocalClipboard.current
+            val scope = rememberCoroutineScope()
+            val vm = LocalSeimei.current
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)) {
+                Text(
+                    b.text, fontFamily = FontFamily.Monospace, fontSize = (size - 2).sp, lineHeight = ((size - 2) * 1.55f).sp,
+                    color = color, softWrap = false,
+                    modifier = Modifier.fillMaxWidth().sideScroll(rememberScrollState())
+                        .padding(start = 12.dp, end = 48.dp, top = 10.dp, bottom = 10.dp),
+                )
+                Box(Modifier.align(Alignment.TopEnd).padding(4.dp).clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f))) {
+                    IconButton({
+                        scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
+                        vm?.snack = "Copied code"
+                    }, Modifier.size(48.dp)) {
+                        Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                    }
+                }
+            }
+        }
+        is Block.Math -> MathBlock(b.node, size, color)
+        is Block.LocalImage -> LocalInlineImage(b.path, b.alt)
+        is Block.Quote -> Row(Modifier.padding(start = 2.dp).height(IntrinsicSize.Min)) {
+            Box(Modifier.width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outline))
+            Spacer(Modifier.width(12.dp))
+            Box(Modifier.weight(1f)) { Blocks(b.blocks, size, LocalExtra.current.text2) }
+        }
+        is Block.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            b.items.forEachIndexed { i, it ->
+                // The web's outside markers: a 1.4 em indent, the marker right-aligned in it
+                Row(Modifier.fillMaxWidth()) {
+                    Text(if (b.ordered) "${b.start + i}." else "•", fontSize = size.sp, lineHeight = (size * 1.5f).sp, color = color,
+                        textAlign = TextAlign.End, modifier = Modifier.width((size * 1.4f).dp).padding(end = 5.dp))
+                    Box(Modifier.weight(1f)) { Blocks(it, size, color) }
+                }
+            }
+        }
+        Block.Rule -> Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).size(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh))
+        is Block.Chart -> ChartView(b.chart, color)
+        Block.Pending -> Box(Modifier.widthIn(max = 560.dp).fillMaxWidth().height(180.dp).clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer))
+        is Block.Note -> Text(b.text, fontSize = (size - 3).sp, lineHeight = ((size - 3) * 1.4f).sp, color = LocalExtra.current.text3)
+        is Block.Maths -> Text(b.text, fontSize = (size + 1).sp, lineHeight = ((size + 1) * 1.6f).sp, color = color,
+            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().clipToBounds())
+        is Block.Table -> androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val scroll = rememberScrollState()
+            // At least the width of the text: the columns share it, 140dp each at the least
+            val cols = maxOf(1, b.head.size, b.rows.maxOfOrNull { it.size } ?: 0)
+            val cell = maxOf(140.dp, maxWidth / cols)
+            // A shade at an edge with more columns beyond it, so a cut on a column edge does not look complete.
+            Box(Modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainer).height(IntrinsicSize.Min)) {
+                Box(Modifier.sideScroll(scroll)) {
+                    // Max intrinsic width, so the row dividers span the whole table.
+                    Column(Modifier.width(IntrinsicSize.Max)) {
+                        TableRow(b.head, head = true, size, cell)
+                        for (r in b.rows) {
+                            Box(Modifier.fillMaxWidth().size(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
+                            TableRow(r, head = false, size, cell)
                         }
                     }
                 }
-            }
-            is Block.Math -> MathBlock(b.node, size, color)
-            is Block.LocalImage -> LocalInlineImage(b.path, b.alt)
-            is Block.Quote -> Row(Modifier.padding(start = 2.dp).height(IntrinsicSize.Min)) {
-                Box(Modifier.width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outline))
-                Spacer(Modifier.width(12.dp))
-                Box(Modifier.weight(1f)) { Blocks(b.blocks, size, LocalExtra.current.text2) }
-            }
-            is Block.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                b.items.forEachIndexed { i, it ->
-                    // The web's outside markers: a 1.4 em indent, the marker right-aligned in it
-                    Row(Modifier.fillMaxWidth()) {
-                        Text(if (b.ordered) "${b.start + i}." else "•", fontSize = size.sp, lineHeight = (size * 1.5f).sp, color = color,
-                            textAlign = TextAlign.End, modifier = Modifier.width((size * 1.4f).dp).padding(end = 5.dp))
-                        Box(Modifier.weight(1f)) { Blocks(it, size, color) }
-                    }
-                }
-            }
-            Block.Rule -> Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).size(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh))
-            is Block.Chart -> ChartView(b.chart, color)
-            Block.Pending -> Box(Modifier.widthIn(max = 560.dp).fillMaxWidth().height(180.dp).clip(RoundedCornerShape(16.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainer))
-            is Block.Note -> Text(b.text, fontSize = (size - 3).sp, lineHeight = ((size - 3) * 1.4f).sp, color = LocalExtra.current.text3)
-            is Block.Maths -> Text(b.text, fontSize = (size + 1).sp, lineHeight = ((size + 1) * 1.6f).sp, color = color,
-                textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().clipToBounds())
-            is Block.Table -> androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val scroll = rememberScrollState()
-                // At least the width of the text: the columns share it, 140dp each at the least
-                val cols = maxOf(1, b.head.size, b.rows.maxOfOrNull { it.size } ?: 0)
-                val cell = maxOf(140.dp, maxWidth / cols)
-                // A shade at an edge with more columns beyond it, so a cut on a column edge does not look complete.
-                Box(Modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainer).height(IntrinsicSize.Min)) {
-                    Box(Modifier.sideScroll(scroll)) {
-                        // Max intrinsic width, so the row dividers span the whole table.
-                        Column(Modifier.width(IntrinsicSize.Max)) {
-                            TableRow(b.head, head = true, size, cell)
-                            for (r in b.rows) {
-                                Box(Modifier.fillMaxWidth().size(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
-                                TableRow(r, head = false, size, cell)
-                            }
-                        }
-                    }
-                    val shade = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = .85f)
-                    val endFade = remember(shade) { Brush.horizontalGradient(listOf(Color.Transparent, shade)) }
-                    val startFade = remember(shade) { Brush.horizontalGradient(listOf(shade, Color.Transparent)) }
-                    if (scroll.canScrollForward) Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp).background(endFade))
-                    if (scroll.canScrollBackward) Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp).background(startFade))
-                }
+                val shade = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = .85f)
+                val endFade = remember(shade) { Brush.horizontalGradient(listOf(Color.Transparent, shade)) }
+                val startFade = remember(shade) { Brush.horizontalGradient(listOf(shade, Color.Transparent)) }
+                if (scroll.canScrollForward) Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp).background(endFade))
+                if (scroll.canScrollBackward) Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp).background(startFade))
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
@@ -16,23 +17,35 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 
 /** The small Markdown dialect of seimei's replies, as the web page's md.js reads it. Text is never run as markup. */
+@Immutable
 sealed interface Block {
     /** A chart block that passed Chart.kt's checks. */
+    @Immutable
     data class Chart(val chart: com.hisamiowo.seimei.Chart) : Block
     /** A chart block still streaming: an empty frame until it closes. */
     data object Pending : Block
     /** A line under a block, such as why a chart didn't draw. */
+    @Immutable
     data class Note(val text: String) : Block
     /** Maths on lines of its own, as text. */
+    @Immutable
     data class Maths(val text: AnnotatedString) : Block
+    @Immutable
     data class Para(val text: AnnotatedString) : Block
+    @Immutable
     data class Heading(val level: Int, val text: AnnotatedString) : Block
+    @Immutable
     data class Code(val text: String) : Block
+    @Immutable
     data class Math(val tex: String, val node: MathNode) : Block
+    @Immutable
     data class LocalImage(val path: String, val alt: String) : Block
+    @Immutable
     data class Quote(val blocks: List<Block>) : Block
+    @Immutable
     data class Bullets(val ordered: Boolean, val start: Int, val items: List<List<Block>>) : Block
     data object Rule : Block
+    @Immutable
     data class Table(val head: List<AnnotatedString>, val rows: List<List<AnnotatedString>>) : Block
 }
 

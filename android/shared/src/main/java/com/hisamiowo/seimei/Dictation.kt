@@ -51,9 +51,9 @@ class Dictation(val host: Host) {
         private set
     var target by mutableStateOf("")
         private set
-    /** The last levels, 0 to 1, newest last: the recording bar's waveform. */
-    var levels by mutableStateOf(List(BARS) { 0f })
-        private set
+    /** The last levels, 0 to 1, oldest first: the recording bar's waveform, updated in place. */
+    private val levelRing = FloatArray(BARS)
+    private var waveformTick by mutableStateOf(0)
     var seconds by mutableStateOf(0)
         private set
     /** Texts for [target]'s field to insert in this order, then clear; while recording, the bar shows them. */
@@ -69,6 +69,12 @@ class Dictation(val host: Host) {
     private var job: Job? = null
     private var kept: List<ByteArray> = emptyList()
     private var keptHint: JSONObject? = null
+
+    /** The waveform buffer for a Canvas draw; reading [waveformTick] there invalidates only the drawing. */
+    fun levelsNow(): FloatArray {
+        if (waveformTick < 0) levelRing.fill(0f)
+        return levelRing
+    }
 
     /** One phrase on its way: its text once back; cancelled when speech went on after it was sent early. */
     private class Slot {
@@ -121,7 +127,8 @@ class Dictation(val host: Host) {
         this.target = target
         state = State.RECORDING
         seconds = 0
-        levels = List(BARS) { 0f }
+        levelRing.fill(0f)
+        waveformTick++
         results.clear()
         partial = ""
         waiting = false
@@ -278,10 +285,12 @@ class Dictation(val host: Host) {
                                 heard = frames
                             }
                         }
-                        // -60 dBFS is silence, -10 is loud speech; the waveform moves every other frame
-                        if (frames % 2 == 0) {
+                        // -60 dBFS is silence, -10 is loud speech; the waveform moves at 12.5 Hz.
+                        if (frames % 4 == 0) {
                             val level = ((db + 60) / 50).coerceIn(0.0, 1.0).toFloat()
-                            levels = levels.drop(1) + level
+                            for (i in 1 until BARS) levelRing[i - 1] = levelRing[i]
+                            levelRing[BARS - 1] = level
+                            waveformTick++
                         }
                         seconds = frames / 50
                     }

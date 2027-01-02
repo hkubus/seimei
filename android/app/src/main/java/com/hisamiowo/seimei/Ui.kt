@@ -95,6 +95,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -270,32 +271,40 @@ fun EmptyState(icon: ImageVector, title: String, subtitle: String = "", action: 
 
 class MainActivity : ComponentActivity() {
     private val vm: Seimei by viewModels()
+    private var motionOff by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) = vm.onStart()
+            override fun onStart(owner: LifecycleOwner) {
+                motionOff = android.provider.Settings.Global.getFloat(
+                    contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f,
+                ) == 0f
+                vm.onStart()
+            }
             override fun onStop(owner: LifecycleOwner) = vm.onStop()
         })
         openTab(intent)
         if (savedInstanceState == null) takeShare(intent)
         setContent {
-            SeimeiTheme(vm.theme, vm.themeMode, vm.accent, vm.customTheme) {
-                // Status and navigation bar icons follow the theme's side, not only the system's.
-                val dark = isDark(vm.themeMode)
-                LaunchedEffect(dark) {
-                    val clear = android.graphics.Color.TRANSPARENT
-                    enableEdgeToEdge(
-                        if (dark) androidx.activity.SystemBarStyle.dark(clear) else androidx.activity.SystemBarStyle.light(clear, clear),
-                        if (dark) androidx.activity.SystemBarStyle.dark(clear) else androidx.activity.SystemBarStyle.light(clear, clear),
-                    )
-                }
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    when (vm.phase) {
-                        Phase.Pair -> if (vm.pairServer == null) ServerScreen(vm) else PairScreen(vm, this)
-                        Phase.Locked -> LockScreen(vm, this)
-                        Phase.Ready -> AppScreen(vm)
+            CompositionLocalProvider(LocalReducedMotion provides motionOff) {
+                SeimeiTheme(vm.theme, vm.themeMode, vm.accent, vm.customTheme) {
+                    // Status and navigation bar icons follow the theme's side, not only the system's.
+                    val dark = isDark(vm.themeMode)
+                    LaunchedEffect(dark) {
+                        val clear = android.graphics.Color.TRANSPARENT
+                        enableEdgeToEdge(
+                            if (dark) androidx.activity.SystemBarStyle.dark(clear) else androidx.activity.SystemBarStyle.light(clear, clear),
+                            if (dark) androidx.activity.SystemBarStyle.dark(clear) else androidx.activity.SystemBarStyle.light(clear, clear),
+                        )
+                    }
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                        when (vm.phase) {
+                            Phase.Pair -> if (vm.pairServer == null) ServerScreen(vm) else PairScreen(vm, this)
+                            Phase.Locked -> LockScreen(vm, this)
+                            Phase.Ready -> AppScreen(vm)
+                        }
                     }
                 }
             }
@@ -722,7 +731,7 @@ fun AppScreen(vm: Seimei) {
         .imePadding().padding(bottom = above)) { d ->
         // The web's snackbar: as wide as its text, 344 at the least, 8 corners, the action at 14 semibold
         val cs = MaterialTheme.colorScheme
-        val measure = rememberTextMeasurer()
+        val measure = rememberTextMeasurer(cacheSize = 64)
         val density = LocalDensity.current
         val label = d.visuals.actionLabel
         val wide = with(density) {
@@ -832,8 +841,9 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     val tk = LocalTokens.current
     Row(Modifier.background(barColor(vm)).statusBarsPadding().fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        val count = drawerNewsCount(vm)
-        val asking = agentCounts(vm).second > 0 ||
+        val agents = remember(vm.workers, vm.sessions, vm.seen) { agentCounts(vm) }
+        val count = drawerNewsCount(vm, agents.second)
+        val asking = agents.second > 0 ||
             vm.threads.any { it.str("id") != vm.activeThreadId && it.optInt("pending_cards") > 0 }
         val hasUpdate = vm.release != null
         val menuDesc = when {

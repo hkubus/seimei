@@ -3,10 +3,15 @@ package com.hisamiowo.seimei
 import android.app.Activity
 import android.app.Application
 import android.content.ActivityNotFoundException
+import android.content.ComponentCallbacks2
 import android.content.ContentValues
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -54,7 +59,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     private val storedBoard = viewModelScope.async(Dispatchers.IO) { if (prefs.device != null) store.read(Store.TASKS) else null }
     private var boardSave: Job? = null
 
-    var phase by mutableStateOf(if (prefs.device != null && DeviceKey.exists()) Phase.Locked else Phase.Pair)
+    var phase by mutableStateOf(if (prefs.device != null) Phase.Locked else Phase.Pair)
         private set
     var authBusy by mutableStateOf(false)
         private set
@@ -204,11 +209,38 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     private var firstId = 0L
     private var threadSwitchGen = 0
     private var backgroundSince = 0L
-    private val images = LruCache<String, ImageBitmap>(48)
+    private val images = object : LruCache<String, ImageBitmap>(IMAGE_CACHE_KIB) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width.toLong() * value.height.toLong() * 4L / 1024L).toInt().coerceAtLeast(1)
+    }
+    private val memoryTrim = object : ComponentCallbacks2 {
+        override fun onTrimMemory(level: Int) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) images.evictAll()
+            else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) images.trimToSize(images.maxSize() / 2)
+        }
+        override fun onLowMemory() = images.evictAll()
+        override fun onConfigurationChanged(newConfig: Configuration) {}
+    }
+    private val cm by lazy { getApplication<Application>().getSystemService(ConnectivityManager::class.java) }
+    @Volatile private var networkOk = true
+    private var netWatch: ConnectivityManager.NetworkCallback? = null
+    private var activeNet: Network? = null
     private var allFetched = 0L
+
+    init {
+        getApplication<Application>().registerComponentCallbacks(memoryTrim)
+        if (prefs.device != null) {
+            viewModelScope.launch {
+                val exists = withContext(Dispatchers.IO) { runCatching { DeviceKey.exists() }.getOrDefault(false) }
+                if (!exists && phase == Phase.Locked) phase = Phase.Pair
+            }
+        }
+    }
 
     override val isReady get() = phase == Phase.Ready
     override val clientName = "phone"
+    override val policy = StreamPolicy(maxChatEvents = Store.CHAT_KEEP * 4)
+    override val hasNetwork get() = networkOk
     override fun currentView(): String = when {
         page != null -> "page"
         tab == "chat" && activeThreadId != null -> "thread:$activeThreadId"
@@ -240,6 +272,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override fun onChatReset() {
         firstId = 0
         hasOlder = false
+    }
+    override fun onChatTrimmed(firstId: Long) {
+        this.firstId = firstId
+        hasOlder = firstId > 1
     }
     override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
     override fun onWorkersTaken() { if (tab == "agents") refreshAll() }
@@ -566,8 +602,61 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     // ---------- foreground and the stream ----------
 
+    private fun startNetworkWatch() {
+        if (netWatch != null) return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { viewModelScope.launch { rerouteNet(network) } }
+            override fun onLost(network: Network) { viewModelScope.launch { if (network == activeNet) rerouteNet(null) } }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val ok = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                viewModelScope.launch {
+                    if (network != activeNet) return@launch
+                    val was = networkOk
+                    networkOk = ok
+                    if (!ok) {
+                        api.dropConnections()
+                    } else if (!was && foreground && isReady) {
+                        api.dropConnections()
+                        connect()
+                        wakePage()
+                    }
+                }
+            }
+        }
+        try {
+            val active = cm.activeNetwork
+            activeNet = active
+            networkOk = active != null && cm.getNetworkCapabilities(active)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            cm.registerDefaultNetworkCallback(cb)
+            netWatch = cb
+        } catch (_: Exception) {
+            netWatch = null
+        }
+    }
+
+    private fun stopNetworkWatch() {
+        val cb = netWatch ?: return
+        netWatch = null
+        try { cm.unregisterNetworkCallback(cb) } catch (_: Exception) {}
+    }
+
+    private fun rerouteNet(n: Network?) {
+        if (n == activeNet) {
+            networkOk = n != null
+            return
+        }
+        activeNet = n
+        networkOk = n != null
+        api.dropConnections()
+        if (n != null && foreground && isReady) {
+            connect()
+            wakePage()
+        }
+    }
+
     fun onStart() {
         foreground = true
+        startNetworkWatch()
         CallService.call?.trackLevels = true
         if (chatInView) unread = 0
         Push.visible = true
@@ -586,6 +675,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     fun onStop() {
         foreground = false
+        stopNetworkWatch()
         CallService.call?.trackLevels = false
         Push.visible = false
         backgroundSince = System.currentTimeMillis()
@@ -1913,9 +2003,16 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
+    override fun onCleared() {
+        stopNetworkWatch()
+        getApplication<Application>().unregisterComponentCallbacks(memoryTrim)
+        super.onCleared()
+    }
+
     companion object {
         const val GRACE = 8000L
         const val LOCK_AFTER = 5 * 60_000L
+        const val IMAGE_CACHE_KIB = 40 * 1024
         const val MAX_SIDE = 1568
         const val MAX_IMAGES = 6
         const val MAX_FILES = 10

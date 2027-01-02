@@ -113,8 +113,9 @@ private class Key(val name: String, val shape: String, val color: Color)
 @Composable
 fun ChartView(c: Chart, color: Color) {
     val t = LocalTokens.current
+    val desc = remember(c) { describe(c) }
     Column(
-        Modifier.widthIn(max = 560.dp).fillMaxWidth().clearAndSetSemantics { contentDescription = describe(c) },
+        Modifier.widthIn(max = 560.dp).fillMaxWidth().clearAndSetSemantics { contentDescription = desc },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         c.title?.let { Text(it, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = color) }
@@ -172,7 +173,7 @@ private fun Plot(c: Chart) {
         val density = LocalDensity.current
         val d = density.density
         val width = if (constraints.maxWidth == Constraints.Infinity) 360 * d else constraints.maxWidth.toFloat()
-        val measurer = rememberTextMeasurer()
+        val measurer = rememberTextMeasurer(cacheSize = 64)
         val style = TextStyle(fontSize = 11.5.sp, fontFamily = Sans, fontFeatureSettings = "tnum")
         val charW = remember(measurer, style) { measurer.measure("0123456789", style).size.width / 10f }
         val t = LocalTokens.current
@@ -216,41 +217,47 @@ private fun dash(d: Float) = PathEffect.dashPathEffect(floatArrayOf(4 * d, 3 * d
 private fun cutTo(l: String, cut: Int) = if (l.length > cut) l.take(maxOf(1, cut - 1)) + "…" else l
 
 // A bar up (or down) from base to end, its data end rounded.
-private fun barPath(x: Float, w: Float, base: Float, end: Float, radius: Float) = Path().apply {
+private fun barPath(path: Path, x: Float, w: Float, base: Float, end: Float, radius: Float): Path {
+    path.rewind()
     val r = minOf(radius, w / 2, abs(base - end))
     val e = if (end < base) end + r else end - r
-    moveTo(x, base)
-    lineTo(x, e)
-    quadraticTo(x, end, x + r, end)
-    lineTo(x + w - r, end)
-    quadraticTo(x + w, end, x + w, e)
-    lineTo(x + w, base)
-    close()
+    path.moveTo(x, base)
+    path.lineTo(x, e)
+    path.quadraticTo(x, end, x + r, end)
+    path.lineTo(x + w - r, end)
+    path.quadraticTo(x + w, end, x + w, e)
+    path.lineTo(x + w, base)
+    path.close()
+    return path
 }
 
-private fun hbarPath(y: Float, h: Float, base: Float, end: Float, radius: Float) = Path().apply {
+private fun hbarPath(path: Path, y: Float, h: Float, base: Float, end: Float, radius: Float): Path {
+    path.rewind()
     val r = minOf(radius, h / 2, abs(base - end))
     val e = if (end > base) end - r else end + r
-    moveTo(base, y)
-    lineTo(e, y)
-    quadraticTo(end, y, end, y + r)
-    lineTo(end, y + h - r)
-    quadraticTo(end, y + h, e, y + h)
-    lineTo(base, y + h)
-    close()
+    path.moveTo(base, y)
+    path.lineTo(e, y)
+    path.quadraticTo(end, y, end, y + r)
+    path.lineTo(end, y + h - r)
+    path.quadraticTo(end, y + h, e, y + h)
+    path.lineTo(base, y + h)
+    path.close()
+    return path
 }
 
 // A line through the values, lifting the pen over gaps.
-private fun linePath(data: List<Double?>, x: (Int) -> Float, y: (Double) -> Float) = Path().apply {
+private fun linePath(path: Path, data: List<Double?>, x: (Int) -> Float, y: (Double) -> Float): Path {
+    path.rewind()
     var pen = false
     data.forEachIndexed { i, v ->
         if (v == null) {
             pen = false
         } else {
-            if (pen) lineTo(x(i), y(v)) else moveTo(x(i), y(v))
+            if (pen) path.lineTo(x(i), y(v)) else path.moveTo(x(i), y(v))
             pen = true
         }
     }
+    return path
 }
 
 // Each x's stack: (start, end) per series, positives up from 0 and negatives down.
@@ -331,6 +338,10 @@ private fun BoxScope.Tip(k: Kit, head: String?, lines: List<TipLine>, start: Flo
 
 private class Cols(val c: Chart.Columns, val width: Float, k: Kit) {
     val d = k.d
+    val bar = Path()
+    val line = Path()
+    val lineStroke = Stroke(2 * d, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    val dashFx = dash(d)
     val n = c.x.size
     val spans = if (c.isStacked) stackSpans(c) else emptyList()
     val ticks: List<Double>
@@ -395,7 +406,7 @@ private fun ColumnsPlot(c: Chart.Columns, width: Float, k: Kit) {
             }
             for (r in c.refs) {
                 val y = g.y(r.value)
-                drawLine(k.text3, Offset(g.left, y), Offset(g.left + g.plotW, y), d, pathEffect = dash(d))
+                drawLine(k.text3, Offset(g.left, y), Offset(g.left + g.plotW, y), d, pathEffect = g.dashFx)
                 label(k, r.label, g.left + g.plotW, y - 7 * d, k.text2, TextAnchor.END, middle = false)
             }
             for (i in 0 until g.n step g.step) {
@@ -415,7 +426,7 @@ private fun ColumnsPlot(c: Chart.Columns, width: Float, k: Kit) {
             if (c.isStacked) {
                 g.spans.forEachIndexed { i, stack ->
                     for (sg in segments(stack, g::y, d)) {
-                        drawPath(barPath(g.x(i) - barW / 2, barW, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alphaOf(i))
+                        drawPath(barPath(g.bar, g.x(i) - barW / 2, barW, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alphaOf(i))
                     }
                 }
             } else if (c.bar) {
@@ -423,12 +434,12 @@ private fun ColumnsPlot(c: Chart.Columns, width: Float, k: Kit) {
                     se.data.forEachIndexed { i, v ->
                         if (v == null || v == 0.0) return@forEachIndexed
                         val bx = g.x(i) - groupW / 2 + si * (barW + 2 * d) + (groupW - per * barW - 2 * d * (per - 1)) / 2
-                        drawPath(barPath(bx, barW, g.y(0.0), g.y(v), 4 * d), k.series[si], alpha = alphaOf(i))
+                        drawPath(barPath(g.bar, bx, barW, g.y(0.0), g.y(v), 4 * d), k.series[si], alpha = alphaOf(i))
                     }
                 }
             } else {
                 c.series.forEachIndexed { si, se ->
-                    drawPath(linePath(se.data, g::x, g::y), k.series[si], style = Stroke(2 * d, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(linePath(g.line, se.data, g::x, g::y), k.series[si], style = g.lineStroke)
                     // A point with gaps both sides has no line to show it.
                     se.data.forEachIndexed { i, v ->
                         if (v != null && se.data.getOrNull(i - 1) == null && se.data.getOrNull(i + 1) == null) drawCircle(k.series[si], 2.5f * d, Offset(g.x(i), g.y(v)))
@@ -458,6 +469,8 @@ private fun ColumnsPlot(c: Chart.Columns, width: Float, k: Kit) {
 
 private class HRows(val c: Chart.Columns, val width: Float, k: Kit) {
     val d = k.d
+    val bar = Path()
+    val dashFx = dash(d)
     val n = c.x.size
     val spans = if (c.isStacked) stackSpans(c) else emptyList()
     val totals = if (c.isStacked) stackTotals(c) else emptyList()
@@ -502,7 +515,7 @@ private fun RowsPlot(c: Chart.Columns, width: Float, k: Kit) {
             c.x.forEachIndexed { i, l -> label(k, cutTo(l, g.cut), 0f, g.rowTop(i) + (g.rowH - ROW_GAP * d) / 2, k.text2) }
             drawLine(k.outline, Offset(g.v(0.0), g.refTop), Offset(g.v(0.0), g.height), d)
             for (r in c.refs) {
-                drawLine(k.text3, Offset(g.v(r.value), g.refTop - 2 * d), Offset(g.v(r.value), g.height), d, pathEffect = dash(d))
+                drawLine(k.text3, Offset(g.v(r.value), g.refTop - 2 * d), Offset(g.v(r.value), g.height), d, pathEffect = g.dashFx)
                 label(k, r.label, g.v(r.value), REF_H * d / 2 - 2 * d, k.text2, TextAnchor.MIDDLE, middle = false)
             }
             val sel = at
@@ -513,7 +526,7 @@ private fun RowsPlot(c: Chart.Columns, width: Float, k: Kit) {
                 if (c.isStacked) {
                     val stack = g.spans[i]
                     for (sg in segments(stack, g::v, d)) {
-                        drawPath(hbarPath(g.rowTop(i), g.thick, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alpha)
+                        drawPath(hbarPath(g.bar, g.rowTop(i), g.thick, sg.base, sg.end, if (sg.outer) 4 * d else 0f), k.series[sg.si], alpha = alpha)
                     }
                     val total = g.totals[i]
                     val tips = stack.filterNotNull().map { it.second }
@@ -522,7 +535,7 @@ private fun RowsPlot(c: Chart.Columns, width: Float, k: Kit) {
                     c.series.forEachIndexed { si, se ->
                         val value = se.data[i] ?: return@forEachIndexed
                         val top = g.rowTop(i) + si * (g.thick + 2 * d)
-                        if (value != 0.0) drawPath(hbarPath(top, g.thick, g.v(0.0), g.v(value), 4 * d), k.series[si], alpha = alpha)
+                        if (value != 0.0) drawPath(hbarPath(g.bar, top, g.thick, g.v(0.0), g.v(value), 4 * d), k.series[si], alpha = alpha)
                         endText(value, top + g.thick / 2, g.v(value), alpha)
                     }
                 }
@@ -910,15 +923,21 @@ private fun CalendarPlot(c: Chart.Calendar, width: Float, k: Kit) {
             val box = Size(g.cell, g.cell)
             var named = Float.NEGATIVE_INFINITY
             for (w in 0 until g.weeks) {
-                val week = List(7) { g.start + w * 7 + it }
+                val base = g.start + w * 7
+                var first: Long? = null
+                for (wd in 0..6) {
+                    val day = base + wd
+                    if (monthDay(day).second == 1) { first = day; break }
+                }
                 // A month's name over the week it starts in (the first week's too), where the last name left room.
-                val first = week.firstOrNull { monthDay(it).second == 1 } ?: if (w == 0) week[6] else null
+                val namedDay = first ?: if (w == 0) base + 6 else null
                 val lx = CAL_LEFT * d + w * g.pitch
-                if (first != null && lx - named >= 3 * k.charW + 6 * d) {
-                    label(k, monthName(monthDay(first).first), lx, (CAL_TOP - 6) * d, k.text3, middle = false)
+                if (namedDay != null && lx - named >= 3 * k.charW + 6 * d) {
+                    label(k, monthName(monthDay(namedDay).first), lx, (CAL_TOP - 6) * d, k.text3, middle = false)
                     named = lx
                 }
-                week.forEachIndexed { wd, day ->
+                for (wd in 0..6) {
+                    val day = base + wd
                     val i = g.index[day]
                     val s = i?.let { g.strength(c.days[it].value) } ?: 0f
                     val at0 = Offset(lx, CAL_TOP * d + wd * g.pitch)
