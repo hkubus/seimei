@@ -1142,13 +1142,16 @@ public struct AuditEntry: Identifiable, Equatable, Sendable {
 
 /// Tracks open "asks" cards across chat and trajectory lanes.
 public final class AsksTracker {
-    var open: [String: (ChatLog, Int)] = [:]
+    var open: [String: (ChatLog, String)] = [:]
     public init() {}
 }
 
 /// Pure event-log reducer for one lane (chat `"c"` or trajectory `"t"`), matching `Chat.kt`.
 public final class ChatLog {
-    public private(set) var items: [ChatItem] = []
+    public private(set) var revision: UInt64 = 0
+    public private(set) var items: [ChatItem] = [] {
+        didSet { revision &+= 1 }
+    }
     public private(set) var said: [Int64: String] = [:]
 
     private let lane: String
@@ -1160,7 +1163,7 @@ public final class ChatLog {
     private var between = false
     private var turn: Int64 = 0
     private var dayKey: String?
-    private var activityIndex: Int?
+    private var activityKey: String?
     private var activityTurnId: Int64 = 0
     private struct WatchEntry {
         var msgKey: String
@@ -1173,7 +1176,7 @@ public final class ChatLog {
         var appliedIds: Set<Int64>
     }
 
-    private var liveActivityByTurn: [Int64: Int] = [:]
+    private var liveActivityByTurn: [Int64: String] = [:]
     private var seenFrom: [Int64: String] = [:]
     private var watchEntries: [String: WatchEntry] = [:]
     private var watchByMsgId: [Int64: String] = [:]
@@ -1183,12 +1186,19 @@ public final class ChatLog {
     private var appliedMsgIds: [Int64: Set<Int64>] = [:]
     private var msgTrigKey: [Int64: String] = [:]
     private var detachedInterimByTurn: [Int64: [ActivityStep]] = [:]
-    private var tools: [String: Int] = [:]
-    private var notes: [String: Int] = [:]
-    private var approvals: [String: Int] = [:]
+    private struct ToolLocation {
+        let itemKey: String
+        let stepIdx: Int
+    }
+    private var tools: [String: ToolLocation] = [:]
+    private var notes: [String: String] = [:]
+    private var approvals: [String: String] = [:]
     private var outcomes: [String: ApprovalDone] = [:]
-    private var msgAt: [Int64: Int] = [:]
+    private var msgAt: [Int64: String] = [:]
     private var itemTurnId: [String: Int64] = [:]
+    private var turnItemKeys: [Int64: [String]] = [:]
+    private var keyIndex: [String: Int] = [:]
+    private var openApprovalCount = 0
     private var spoken: Set<Int64> = []
     private var seenIds: Set<Int64> = []
     private var seq = 0
@@ -1214,7 +1224,7 @@ public final class ChatLog {
     }
 
     public var waitingApprovals: Int {
-        approvals.keys.filter { outcomes[$0] == nil }.count
+        openApprovalCount
     }
 
     /// Returns and clears row updates produced since the last drain; history replay discards them.
@@ -1228,8 +1238,10 @@ public final class ChatLog {
     @discardableResult
     private func put(_ item: ChatItem) -> Int {
         items.append(item)
+        let idx = items.count - 1
+        keyIndex[item.id] = idx
         lastSaid = nil
-        return items.count - 1
+        return idx
     }
 
     @discardableResult
@@ -1240,16 +1252,18 @@ public final class ChatLog {
     }
 
     private func addNote(text: String, level: String, t: Double, key: String) {
-        if let idx = notes[text], case .note(let k, let txt, let lvl, let n, let prevT) = items[idx],
+        if let itemKey = notes[text], let idx = keyIndex[itemKey],
+           case .note(let k, let txt, let lvl, let n, let prevT) = items[idx],
            t - prevT < ChatLog.repeatSeconds {
             items[idx] = .note(key: k, text: txt, level: lvl, count: n + 1, t: t > 0 ? t : prevT)
             return
         }
-        notes[text] = put(.note(key: key, text: text, level: level, count: 1, t: t))
+        notes[text] = key
+        put(.note(key: key, text: text, level: level, count: 1, t: t))
     }
 
     public func local(_ text: String, level: String = "error") {
-        activityIndex = nil
+        activityKey = nil
         seq += 1
         put(.note(key: "local\(seq)", text: text, level: level, count: 1, t: Date().timeIntervalSince1970))
     }
@@ -1275,13 +1289,83 @@ public final class ChatLog {
         }
     }
 
-    func settleAsk(at index: Int, word: String) {
-        guard index < items.count,
+    func settleAsk(atKey key: String, word: String) {
+        guard let index = keyIndex[key], index < items.count,
               case .worker(let k, let ev, let name, let w, let txt, let m, let cwd, let eff, _, let sid, let stitle) = items[index] else {
             return
         }
         items[index] = .worker(key: k, event: ev, name: name, worker: w, text: txt, model: m, cwd: cwd, effort: eff, settled: word,
             swarmId: sid, swarmTitle: stitle)
+    }
+
+    private func setItemTurn(_ key: String, _ turnId: Int64) {
+        if let old = itemTurnId[key] {
+            if old == turnId { return }
+            if var keys = turnItemKeys[old] {
+                keys.removeAll { $0 == key }
+                if keys.isEmpty { turnItemKeys.removeValue(forKey: old) } else { turnItemKeys[old] = keys }
+            }
+        }
+        itemTurnId[key] = turnId
+        turnItemKeys[turnId, default: []].append(key)
+    }
+
+    private func removeItemTurn(_ key: String) {
+        guard let old = itemTurnId.removeValue(forKey: key) else { return }
+        if var keys = turnItemKeys[old] {
+            keys.removeAll { $0 == key }
+            if keys.isEmpty { turnItemKeys.removeValue(forKey: old) } else { turnItemKeys[old] = keys }
+        }
+    }
+
+    private func activityIndex(for key: String?) -> Int? {
+        guard let key, let idx = keyIndex[key], idx < items.count, case .activity = items[idx] else {
+            return nil
+        }
+        return idx
+    }
+
+    private func msgIndex(_ id: Int64) -> Int? {
+        guard let key = msgAt[id], let idx = keyIndex[key] else { return nil }
+        return idx
+    }
+
+    private func refreshKeyIndex(from start: Int) {
+        if start <= 0 {
+            keyIndex.removeAll(keepingCapacity: true)
+        }
+        let first = max(0, start)
+        guard first < items.count else { return }
+        for i in first..<items.count {
+            keyIndex[items[i].id] = i
+        }
+    }
+
+    @discardableResult
+    private func removeItems(_ keys: Set<String>) -> Int? {
+        guard !keys.isEmpty else { return nil }
+        var start: Int?
+        for k in keys {
+            if let idx = keyIndex[k] { start = min(start ?? idx, idx) }
+        }
+        guard let first = start else { return nil }
+        items.removeAll { keys.contains($0.id) }
+        for k in keys {
+            keyIndex.removeValue(forKey: k)
+            removeItemTurn(k)
+        }
+        refreshKeyIndex(from: first)
+        return first
+    }
+
+    @discardableResult
+    private func removeItemKey(_ key: String) -> Int? {
+        guard let idx = keyIndex[key] else { return nil }
+        items.remove(at: idx)
+        keyIndex.removeValue(forKey: key)
+        removeItemTurn(key)
+        refreshKeyIndex(from: idx)
+        return idx
     }
 
     /// Diagnostic system notices (cache invalidation, compaction) stay in the trajectory and out of chat.
@@ -1321,8 +1405,11 @@ public final class ChatLog {
                 note: jsonStr(ev, "note"),
                 by: jsonStr(ev, "by")
             )
+            if outcomes[aid] == nil, approvals[aid] != nil {
+                openApprovalCount = max(0, openApprovalCount - 1)
+            }
             outcomes[aid] = done
-            if let idx = approvals[aid],
+            if let itemKey = approvals[aid], let idx = keyIndex[itemKey],
                case .approval(let k, let a, let who, let act, let tgt, let det, let exp, _, let opts, let sub, let suba, _, let sec, let w, let sid, let stitle) = items[idx] {
                 items[idx] = .approval(
                     key: k, aid: a, who: who, action: act, target: tgt, detail: det, expires: exp,
@@ -1335,7 +1422,7 @@ public final class ChatLog {
 
         if type == "offer" {
             let re = jsonInt64(ev, "re")
-            if let idx = msgAt[re],
+            if let idx = msgIndex(re),
                case .msg(let k, let role, let txt, let imgs, let mt, let files, let anc, let rep, let th, let tn, let snd, _, let v, let tr, let tag) = items[idx] {
                 items[idx] = .msg(
                     key: k, role: role, text: txt, images: imgs, t: mt, files: files, anchor: anc,
@@ -1381,7 +1468,7 @@ public final class ChatLog {
             guard type == "assistant" && compactTurns && replaces > 0 else { return false }
             if !evWatchId.isEmpty {
                 let resolvedWid = watchEntries[evWatchId] != nil ? evWatchId : (watchByMsgId[replaces] ?? evWatchId)
-                if let entry = watchEntries[resolvedWid], msgAt[entry.msgId] != nil { return true }
+                if let entry = watchEntries[resolvedWid], msgIndex(entry.msgId) != nil { return true }
             }
             return resolveRootMsgId(replaces) != nil
         }()
@@ -1395,7 +1482,7 @@ public final class ChatLog {
         let turnId = jsonInt64(ev, "turn")
         if lane == "t" && turnId > 0 && turnId != turn && type != "tool_result" {
             turn = turnId
-            activityIndex = nil
+            activityKey = nil
             addTrig(key: "g\(key)", why: jsonStr(ev, "why"))
         } else if lane == "t" && turnId == 0 {
             turn = 0
@@ -1403,7 +1490,7 @@ public final class ChatLog {
 
         if lane == "c" && fId > 0 && type != "tool_result" && type != "user" {
             if seenFrom[fId] == nil && !willReplaceInPlace {
-                activityIndex = nil
+                activityKey = nil
                 if let tk = addTrig(key: "from\(key)", why: evWhy) {
                     seenFrom[fId] = tk
                 } else {
@@ -1429,44 +1516,43 @@ public final class ChatLog {
             let step = ActivityStep.tool(call)
             let existingIdx: Int?
             if evTurnId > 0 {
-                if let i = liveActivityByTurn[evTurnId], i < items.count, case .activity = items[i] {
-                    existingIdx = i
-                } else {
-                    existingIdx = nil
-                }
+                existingIdx = liveActivityByTurn[evTurnId].flatMap { activityIndex(for: $0) }
             } else {
-                existingIdx = (activityIndex != nil && activityTurnId == 0) ? activityIndex : nil
+                existingIdx = activityTurnId == 0 ? activityIndex(for: activityKey) : nil
             }
-            if let idx = existingIdx, case .activity(let k, let steps) = items[idx] {
-                items[idx] = .activity(key: k, steps: steps + [step])
-                tools[call.id] = idx
+            if let idx = existingIdx, case .activity(let k, var steps) = items[idx] {
+                items[idx] = .day(key: "", t: 0)
+                steps.append(step)
+                items[idx] = .activity(key: k, steps: steps)
+                tools[call.id] = ToolLocation(itemKey: k, stepIdx: steps.count - 1)
             } else {
-                let idx = put(.activity(key: key, steps: [step]))
+                put(.activity(key: key, steps: [step]))
                 if evTurnId > 0 {
-                    itemTurnId[key] = evTurnId
-                    liveActivityByTurn[evTurnId] = idx
+                    setItemTurn(key, evTurnId)
+                    liveActivityByTurn[evTurnId] = key
                 } else {
                     activityTurnId = 0
-                    activityIndex = idx
+                    activityKey = key
                 }
-                tools[call.id] = idx
+                tools[call.id] = ToolLocation(itemKey: key, stepIdx: 0)
             }
             return
         }
 
         if type == "tool_result" {
             let tid = jsonStr(ev, "tool_id")
-            guard let idx = tools[tid], case .activity(let k, let steps) = items[idx] else { return }
+            guard let loc = tools[tid], let idx = keyIndex[loc.itemKey],
+                  case .activity(let k, var steps) = items[idx],
+                  loc.stepIdx < steps.count,
+                  case .tool(var c) = steps[loc.stepIdx], c.id == tid, c.running else { return }
             let isErr = (ev["error"] as? Bool) ?? false
             let outText = jsonStr(ev, "text")
-            let updated = steps.map { step -> ActivityStep in
-                guard case .tool(var c) = step, c.id == tid, c.running else { return step }
-                c.running = false
-                c.error = isErr
-                c.out = (!outText.isEmpty || !c.command.isEmpty) ? outText : "No output"
-                return .tool(c)
-            }
-            items[idx] = .activity(key: k, steps: updated)
+            c.running = false
+            c.error = isErr
+            c.out = (!outText.isEmpty || !c.command.isEmpty) ? outText : "No output"
+            items[idx] = .day(key: "", t: 0)
+            steps[loc.stepIdx] = .tool(c)
+            items[idx] = .activity(key: k, steps: steps)
             return
         }
 
@@ -1476,31 +1562,29 @@ public final class ChatLog {
             let step = ActivityStep.thought(text)
             let existingIdx: Int?
             if evTurnId > 0 {
-                if let i = liveActivityByTurn[evTurnId], i < items.count, case .activity = items[i] {
-                    existingIdx = i
-                } else {
-                    existingIdx = nil
-                }
+                existingIdx = liveActivityByTurn[evTurnId].flatMap { activityIndex(for: $0) }
             } else {
-                existingIdx = (activityIndex != nil && activityTurnId == 0) ? activityIndex : nil
+                existingIdx = activityTurnId == 0 ? activityIndex(for: activityKey) : nil
             }
-            if let idx = existingIdx, case .activity(let k, let steps) = items[idx] {
-                items[idx] = .activity(key: k, steps: steps + [step])
+            if let idx = existingIdx, case .activity(let k, var steps) = items[idx] {
+                items[idx] = .day(key: "", t: 0)
+                steps.append(step)
+                items[idx] = .activity(key: k, steps: steps)
             } else {
-                let idx = put(.activity(key: key, steps: [step]))
+                put(.activity(key: key, steps: [step]))
                 if evTurnId > 0 {
-                    itemTurnId[key] = evTurnId
-                    liveActivityByTurn[evTurnId] = idx
+                    setItemTurn(key, evTurnId)
+                    liveActivityByTurn[evTurnId] = key
                 } else {
                     activityTurnId = 0
-                    activityIndex = idx
+                    activityKey = key
                 }
             }
             return
         }
 
         let isQueued = (ev["queued"] as? Bool) ?? false
-        activityIndex = nil
+        activityKey = nil
         let id = eventId
         if type == "voice_end" || type == "voice_summary" { return }
 
@@ -1514,7 +1598,7 @@ public final class ChatLog {
             if type == "assistant" && compactTurns && !evWatchId.isEmpty && replaces > 0 {
                 let resolvedWid = watchEntries[evWatchId] != nil ? evWatchId : (watchByMsgId[replaces] ?? evWatchId)
                 if var entry = watchEntries[resolvedWid], !entry.appliedIds.contains(id),
-                   let rootIdx = msgAt[entry.msgId],
+                   let rootIdx = msgIndex(entry.msgId),
                    case .msg(let rk, let rRole, let rText, let rImgs, _, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, let rTrace, let rTag) = items[rootIdx] {
                     let sameTurn = evTurnId > 0 && itemTurnId[rk] == evTurnId
                     if sameTurn {
@@ -1533,23 +1617,17 @@ public final class ChatLog {
                         entry.count += 1
                         if evTurnId > 0 { entry.countedTurns.insert(evTurnId) }
                     }
-                    if evTurnId > 0 { itemTurnId[rk] = evTurnId }
+                    if evTurnId > 0 { setItemTurn(rk, evTurnId) }
                     if t > 0 { entry.updatedAt = t }
                     if id > 0 {
                         entry.appliedIds.insert(id)
                         watchByMsgId[id] = resolvedWid
                         msgRootId[id] = entry.msgId
                     }
-                    var snapNeeded = false
-                    let snap = snapshotIndexKeys()
                     if fId > 0, let dupKey = seenFrom[fId], !dupKey.isEmpty, dupKey != entry.trigKey {
-                        items.removeAll { $0.id == dupKey }
-                        snapNeeded = true
+                        removeItemKey(dupKey)
                     }
-                    if updateWatchTrig(entry: &entry) {
-                        snapNeeded = true
-                    }
-                    if snapNeeded { reindex(snap) }
+                    updateWatchTrig(entry: &entry)
                     watchEntries[resolvedWid] = entry
                     if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
                     return
@@ -1558,7 +1636,7 @@ public final class ChatLog {
             if type == "assistant" && compactTurns && replaces > 0,
                let rootId = resolveRootMsgId(replaces),
                !(appliedMsgIds[rootId]?.contains(id) ?? false),
-               let rootIdx = msgAt[rootId],
+               let rootIdx = msgIndex(rootId),
                case .msg(let rk, let rRole, let rText, let rImgs, let rT, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, let rTrace, let rTag) = items[rootIdx] {
                 let sameTurn = evTurnId > 0 && itemTurnId[rk] == evTurnId
                 if sameTurn {
@@ -1577,11 +1655,9 @@ public final class ChatLog {
                     msgRootId[id] = rootId
                     appliedMsgIds[rootId, default: [rootId]].insert(id)
                 }
-                if evTurnId > 0 { itemTurnId[rk] = evTurnId }
+                if evTurnId > 0 { setItemTurn(rk, evTurnId) }
                 if fId > 0, let dupKey = seenFrom[fId], !dupKey.isEmpty, dupKey != msgTrigKey[rootId] {
-                    let snap = snapshotIndexKeys()
-                    items.removeAll { $0.id == dupKey }
-                    reindex(snap)
+                    removeItemKey(dupKey)
                 }
                 if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
                 return
@@ -1614,20 +1690,20 @@ public final class ChatLog {
             let files = ((ev["files"] as? [[String: Any]]) ?? []).map { jsonFileRef($0) }
             let sender = (ev["from"] as? String) ?? ""
             let tag: MessageTag? = isQueued ? .queued : nil
-            let at = put(.msg(
+            put(.msg(
                 key: key, role: type, text: text, images: images, t: t, files: files,
                 anchor: anchor, reply: (lane == "t" && type == "assistant") ? id : 0,
                 thread: jsonStr(ev, "thread"), threadName: jsonStr(ev, "thread_name"),
                 sender: sender, offer: false, voiced: voiced, trace: nil, tag: tag
             ))
-            if id > 0 { msgAt[id] = at }
+            if id > 0 { msgAt[id] = key }
             if type == "assistant" && id > 0 {
                 appliedMsgIds[id] = [id]
                 if fId > 0, let tk = seenFrom[fId], !tk.isEmpty {
                     msgTrigKey[id] = tk
                 }
             }
-            if type == "assistant" && evTurnId > 0 { itemTurnId[key] = evTurnId }
+            if type == "assistant" && evTurnId > 0 { setItemTurn(key, evTurnId) }
             if type == "assistant" && compactTurns && !evWatchId.isEmpty && watchEntries[evWatchId] == nil && evTurnId == 0 {
                 let trigKey = (fId > 0 ? seenFrom[fId] : nil).flatMap { $0.isEmpty ? nil : $0 }
                 watchEntries[evWatchId] = WatchEntry(
@@ -1653,7 +1729,7 @@ public final class ChatLog {
         case "worker":
             let event = jsonStr(ev, "event")
             let wid = jsonStr(ev, "worker")
-            if event != "summoned", let (owner, idx) = asks.open.removeValue(forKey: wid) {
+            if event != "summoned", let (owner, itemKey) = asks.open.removeValue(forKey: wid) {
                 let word: String
                 if event == "settled" && jsonStr(ev, "by") == "user" {
                     word = "Done"
@@ -1662,12 +1738,12 @@ public final class ChatLog {
                 } else {
                     word = "Closed"
                 }
-                owner.settleAsk(at: idx, word: word)
+                owner.settleAsk(atKey: itemKey, word: word)
             }
             if event == "replied" || event == "settled" {
                 break
             } else if ChatLog.workerCards.contains(event) {
-                if event == "asking" { asks.open[wid] = (self, items.count) }
+                if event == "asking" { asks.open[wid] = (self, key) }
                 put(.worker(
                     key: key, event: event, name: jsonStr(ev, "name"), worker: wid,
                     text: jsonStr(ev, "text"), model: jsonStr(ev, "model"),
@@ -1709,7 +1785,9 @@ public final class ChatLog {
                 )
             }
             let done = outcomes[aid]
-            approvals[aid] = put(.approval(
+            if approvals[aid] == nil && done == nil { openApprovalCount += 1 }
+            approvals[aid] = key
+            put(.approval(
                 key: key, aid: aid, who: jsonStr(ev, "who"), action: jsonStr(ev, "action"),
                 target: jsonStr(ev, "target"), detail: jsonStr(ev, "detail"),
                 expires: jsonDouble(ev, "expires"), outcome: done?.outcome,
@@ -1735,32 +1813,20 @@ public final class ChatLog {
         }
     }
 
-    private struct IndexSnapshot {
-        let activityKey: String?
-        let liveActKeys: [Int64: String]
-    }
-
-    private func snapshotIndexKeys() -> IndexSnapshot {
-        let actKey = activityIndex.flatMap { $0 < items.count ? items[$0].id : nil }
-        var liveKeys: [Int64: String] = [:]
-        for (tid, idx) in liveActivityByTurn where idx < items.count {
-            liveKeys[tid] = items[idx].id
-        }
-        return IndexSnapshot(activityKey: actKey, liveActKeys: liveKeys)
-    }
-
     /// Updates (or inserts) the living trigger header for a recurring watch entry; returns true if indices shifted.
     @discardableResult
     private func updateWatchTrig(entry: inout WatchEntry) -> Bool {
         let label = watchHeaderText(why: entry.baseWhy, updatedAt: entry.updatedAt, count: entry.count)
-        if let tk = entry.trigKey, let tIdx = items.firstIndex(where: { $0.id == tk }) {
+        if let tk = entry.trigKey, let tIdx = keyIndex[tk], tIdx < items.count, items[tIdx].id == tk {
             items[tIdx] = .trig(key: tk, text: label)
             return false
         }
-        if entry.count > 1, let mIdx = items.firstIndex(where: { $0.id == entry.msgKey }) {
+        if entry.count > 1, let mIdx = keyIndex[entry.msgKey], mIdx < items.count, items[mIdx].id == entry.msgKey {
             let tk = "from\(entry.msgKey)"
             items.insert(.trig(key: tk, text: label), at: mIdx)
             entry.trigKey = tk
+            keyIndex[tk] = mIdx
+            refreshKeyIndex(from: mIdx)
             return true
         }
         return false
@@ -1770,7 +1836,7 @@ public final class ChatLog {
     private func resolveRootMsgId(_ id: Int64) -> Int64? {
         guard id > 0 else { return nil }
         let root = msgRootId[id] ?? id
-        return msgAt[root] != nil ? root : nil
+        return msgIndex(root) != nil ? root : nil
     }
 
     /// Folds activity blocks and interim replies from a tracked turn (and any merged pre-steer turns) into a TurnTrace on its final reply.
@@ -1787,7 +1853,7 @@ public final class ChatLog {
         let existingEntry = resolvedWatchId.isEmpty ? nil : watchEntries[resolvedWatchId]
         let replacedRootId: Int64? = {
             if !resolvedWatchId.isEmpty {
-                if existingEntry == nil && msgAt[finalId] == nil {
+                if existingEntry == nil && msgIndex(finalId) == nil {
                     return resolveRootMsgId(finalId)
                 }
                 return nil
@@ -1795,7 +1861,7 @@ public final class ChatLog {
             if replaces > 0 {
                 return resolveRootMsgId(replaces)
             }
-            return msgAt[finalId] == nil ? resolveRootMsgId(finalId) : nil
+            return msgIndex(finalId) == nil ? resolveRootMsgId(finalId) : nil
         }()
         let isNonWatchReplace = resolvedWatchId.isEmpty && replaces > 0 && replacedRootId != nil
         let alreadyApplied: Bool = {
@@ -1803,7 +1869,7 @@ public final class ChatLog {
             if let rootId = replacedRootId { return appliedMsgIds[rootId]?.contains(finalId) ?? false }
             return false
         }()
-        guard alreadyApplied || msgAt[finalId] != nil else { return }
+        guard alreadyApplied || msgIndex(finalId) != nil else { return }
 
         let fk = "e\(finalId)"
         let targetRootId = existingEntry?.msgId ?? replacedRootId ?? finalId
@@ -1818,7 +1884,15 @@ public final class ChatLog {
         }
         var traceItems: [ActivityStep] = []
         var removeKeys: Set<String> = []
-        for item in items {
+        var candidateIndices: Set<Int> = []
+        if let targetIdx = keyIndex[targetKey] { candidateIndices.insert(targetIdx) }
+        for tid in allTurns {
+            for k in turnItemKeys[tid] ?? [] {
+                if let idx = keyIndex[k] { candidateIndices.insert(idx) }
+            }
+        }
+        for idx in candidateIndices.sorted() where idx < items.count {
+            let item = items[idx]
             let k = item.id
             if k == targetKey {
                 if !detachedInterims.isEmpty {
@@ -1875,13 +1949,13 @@ public final class ChatLog {
 
         for tid in allTurns { liveActivityByTurn.removeValue(forKey: tid) }
 
-        if var entry = existingEntry, let rootIdx = msgAt[entry.msgId],
+        if var entry = existingEntry, let rootIdx = msgIndex(entry.msgId),
            case .msg(let rk, let rRole, let rText, let rImgs, let rT, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, _, let rTag) = items[rootIdx] {
             var nextText = rText
             var nextImgs = rImgs
             var nextT = rT
             var nextFiles = rFiles
-            if !alreadyApplied, let finalIdx = msgAt[finalId],
+            if !alreadyApplied, let finalIdx = msgIndex(finalId),
                case .msg(_, "assistant", let fText, let fImgs, let fT, let fFiles, _, _, _, _, _, _, _, _, _) = items[finalIdx] {
                 nextText = fText
                 nextImgs = fImgs
@@ -1908,27 +1982,20 @@ public final class ChatLog {
                     removeKeys.insert(dupTrig)
                 }
             }
-            let snap = snapshotIndexKeys()
-            var mutated = false
-            if !removeKeys.isEmpty {
-                items.removeAll { removeKeys.contains($0.id) }
-                for k in removeKeys { itemTurnId.removeValue(forKey: k) }
-                mutated = true
-            }
-            if updateWatchTrig(entry: &entry) { mutated = true }
+            removeItems(removeKeys)
+            updateWatchTrig(entry: &entry)
             watchEntries[resolvedWatchId] = entry
-            if mutated { reindex(snap) }
             if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
             return
         }
 
-        if isNonWatchReplace, let rootId = replacedRootId, let rootIdx = msgAt[rootId],
+        if isNonWatchReplace, let rootId = replacedRootId, let rootIdx = msgIndex(rootId),
            case .msg(let rk, let rRole, let rText, let rImgs, let rT, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, let rTrace, let rTag) = items[rootIdx] {
             var nextText = rText
             var nextImgs = rImgs
             var nextT = rT
             var nextFiles = rFiles
-            if !alreadyApplied, let finalIdx = msgAt[finalId],
+            if !alreadyApplied, let finalIdx = msgIndex(finalId),
                case .msg(_, "assistant", let fText, let fImgs, let fT, let fFiles, _, _, _, _, _, _, _, _, _) = items[finalIdx] {
                 nextText = fText
                 nextImgs = fImgs
@@ -1965,17 +2032,12 @@ public final class ChatLog {
                     removeKeys.insert(dupTrig)
                 }
             }
-            let snap = snapshotIndexKeys()
-            if !removeKeys.isEmpty {
-                items.removeAll { removeKeys.contains($0.id) }
-                for k in removeKeys { itemTurnId.removeValue(forKey: k) }
-                reindex(snap)
-            }
+            removeItems(removeKeys)
             if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
             return
         }
 
-        guard let finalIdx = msgAt[targetRootId],
+        guard let finalIdx = msgIndex(targetRootId),
               case .msg(
                 _, let fRole, let fText, let fImgs, let fT, let fFiles, let fAnc,
                 let fRep, let fTh, let fTn, let fSnd, let fOffer, let fVoiced, _, let fTag
@@ -1993,25 +2055,22 @@ public final class ChatLog {
             trace: trace, tag: fTag
         )
 
-        var mutated = false
-        let snap = snapshotIndexKeys()
-        if !removeKeys.isEmpty {
-            items.removeAll { removeKeys.contains($0.id) }
-            for k in removeKeys { itemTurnId.removeValue(forKey: k) }
-            mutated = true
-        }
+        removeItems(removeKeys)
         // Keep a promoted watch/event turn's trigger header directly above its compacted final reply.
         var foundTrigKey: String? = nil
         for tid in allTurns {
             if let trigKey = seenFrom[tid], !trigKey.isEmpty,
-               let tIdx = items.firstIndex(where: { $0.id == trigKey }),
-               let fIdx = items.firstIndex(where: { $0.id == targetKey }) {
+               let tIdx = keyIndex[trigKey],
+               let targetIdxBefore = keyIndex[targetKey] {
                 foundTrigKey = trigKey
-                if tIdx + 1 != fIdx {
+                if tIdx + 1 != targetIdxBefore {
                     let trigItem = items.remove(at: tIdx)
-                    let targetIdx = items.firstIndex(where: { $0.id == targetKey }) ?? items.count
-                    items.insert(trigItem, at: targetIdx)
-                    mutated = true
+                    keyIndex.removeValue(forKey: trigKey)
+                    let adjusted = tIdx < targetIdxBefore ? targetIdxBefore - 1 : targetIdxBefore
+                    let insertAt = min(adjusted, items.count)
+                    items.insert(trigItem, at: insertAt)
+                    keyIndex[trigKey] = insertAt
+                    refreshKeyIndex(from: min(tIdx, insertAt))
                 }
             }
         }
@@ -2027,9 +2086,6 @@ public final class ChatLog {
                 appliedIds: applied
             )
             for mid in applied { watchByMsgId[mid] = resolvedWatchId }
-        }
-        if mutated {
-            reindex(snap)
         }
         if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: targetKey, kind: .finished)) }
     }
@@ -2134,7 +2190,6 @@ public final class ChatLog {
         }
 
         guard !traceByFinalKey.isEmpty else { return }
-        let snap = snapshotIndexKeys()
         for i in items.indices {
             if case .msg(
                 let k, let role, let txt, let imgs, let mt, let files, let anc,
@@ -2147,8 +2202,7 @@ public final class ChatLog {
                 )
             }
         }
-        items.removeAll { removeKeys.contains($0.id) }
-        reindex(snap)
+        removeItems(removeKeys)
         if lane == "c" {
             for item in items where traceByFinalKey[item.id] != nil {
                 pendingUpdates.append(ChatRowUpdate(key: item.id, kind: .finished))
@@ -2156,41 +2210,6 @@ public final class ChatLog {
         }
     }
 
-    private func reindex(_ snap: IndexSnapshot) {
-        activityIndex = nil
-        liveActivityByTurn.removeAll(keepingCapacity: true)
-        tools.removeAll(keepingCapacity: true)
-        notes.removeAll(keepingCapacity: true)
-        approvals.removeAll(keepingCapacity: true)
-        msgAt.removeAll(keepingCapacity: true)
-        var turnByActKey: [String: Int64] = [:]
-        for (tid, k) in snap.liveActKeys { turnByActKey[k] = tid }
-        for (i, item) in items.enumerated() {
-            let k = item.id
-            if k == snap.activityKey { activityIndex = i }
-            if let tid = turnByActKey[k] { liveActivityByTurn[tid] = i }
-            switch item {
-            case .activity(_, let steps):
-                for s in steps {
-                    if case .tool(let c) = s { tools[c.id] = i }
-                }
-            case .note(_, let text, _, _, _):
-                notes[text] = i
-            case .approval(_, let aid, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
-                approvals[aid] = i
-            case .msg(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
-                if k.hasPrefix("e"), let evId = Int64(k.dropFirst()) {
-                    msgAt[evId] = i
-                }
-            case .worker(_, let ev, _, let wid, _, _, _, _, _, _, _):
-                if ev == "asking", let (owner, _) = asks.open[wid], owner === self {
-                    asks.open[wid] = (self, i)
-                }
-            default:
-                break
-            }
-        }
-    }
 }
 
 // MARK: - Helpers
