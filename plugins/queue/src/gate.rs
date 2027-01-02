@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use seimei_core::util::now;
 
@@ -117,6 +117,17 @@ impl State {
         self.admit(at);
     }
 
+    /// Seconds until the next time-based event: a holder's linger expiry, a waiter keepalive, or a long idle wait.
+    pub fn next_wait(&self, at: f64, last_ka: f64) -> f64 {
+        if let Some(t) = self.holder.as_ref().and_then(|h| h.idle_since) {
+            return (t + LINGER - at).max(0.01);
+        }
+        if self.waiters.is_empty() {
+            return 60.0;
+        }
+        (last_ka + KEEPALIVE - at).max(0.01)
+    }
+
     fn admit(&mut self, at: f64) {
         if self.holder.as_ref().is_some_and(|h| h.idle_since.is_some_and(|t| at - t >= LINGER)) {
             self.holder = None;
@@ -165,6 +176,7 @@ pub struct Gate {
     pub serving: AtomicBool,
     conns: Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>,
     next: Mutex<u64>,
+    wake: Notify,
 }
 
 impl Gate {
@@ -200,10 +212,10 @@ impl Gate {
         tokio::spawn(async move {
             let mut last_ka = now();
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
                 let at = now();
                 me.with(|st| st.tick(at));
-                if at - last_ka >= KEEPALIVE {
+                let has_waiters = !me.state.lock().unwrap().waiters.is_empty();
+                if has_waiters && at - last_ka >= KEEPALIVE {
                     last_ka = at;
                     let waiting: Vec<u64> = me.state.lock().unwrap().waiters.iter().map(|(c, _)| *c).collect();
                     let conns = me.conns.lock().unwrap();
@@ -212,6 +224,13 @@ impl Gate {
                             let _ = tx.send("ka\n".into());
                         }
                     }
+                } else if !has_waiters {
+                    last_ka = at;
+                }
+                let wait = me.state.lock().unwrap().next_wait(now(), last_ka);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                    _ = me.wake.notified() => {}
                 }
             }
         });
@@ -284,6 +303,7 @@ impl Gate {
         });
         let job = Job { agent: agent_of(&cg), scope: cg, pid, cmd: cmdline(pid), device, since: now() };
         self.with(|st| st.acquire(conn, job, now()));
+        self.wake.notify_one();
         // The shim keeps the connection for its process's life: EOF or "release" ends it.
         let mut line = String::new();
         loop {
@@ -295,6 +315,7 @@ impl Gate {
             }
         }
         self.with(|st| st.left(conn, now()));
+        self.wake.notify_one();
         self.conns.lock().unwrap().remove(&conn);
     }
 }
@@ -352,5 +373,21 @@ mod tests {
         let out = st.drain();
         assert_eq!(out.last(), Some(&(4, "grant id=L1 class=batch".to_string())));
         assert_eq!(st.status(20.0)["waiters"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn next_wait_follows_linger_keepalive_and_idle() {
+        let mut st = State::default();
+        assert_eq!(st.next_wait(0.0, 0.0), 60.0);
+        st.acquire(1, job("s1"), 0.0);
+        st.acquire(2, job("s2"), 0.0);
+        st.drain();
+        assert!((st.next_wait(0.0, 0.0) - KEEPALIVE).abs() < 1e-6);
+        st.left(1, 10.0);
+        assert!((st.next_wait(10.0, 0.0) - LINGER).abs() < 1e-6);
+        st.tick(13.0);
+        st.drain();
+        assert!(st.holder.is_some());
+        assert_eq!(st.next_wait(13.0, 0.0), 60.0);
     }
 }

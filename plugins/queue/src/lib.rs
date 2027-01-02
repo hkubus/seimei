@@ -262,13 +262,14 @@ impl Queue {
         if snap["holder"].is_null() && waiters.is_empty() {
             watches.fire("queue_free", "the queue", "nothing holds or waits for the GPU/NPU turn");
         }
-        let names = names(state);
+        let mut cached_names: Option<HashMap<String, String>> = None;
         for r in watches.rules().iter().filter(|r| r["trigger"] == "queue_wait") {
             let limit = wait_minutes(r["target"].as_str().unwrap_or("")).unwrap_or(10.0) * 60.0;
             for w in waiters.iter().filter(|w| at - w["since"].as_f64().unwrap_or(at) >= limit) {
                 let tag = format!("{}:{}:{}", as_text(&r["id"]), w["pid"], w["since"]);
                 if self.told.lock().unwrap().insert(tag) {
-                    watches.fire_rule(r, &as_text(&w["agent"]), &format!("waits: {}", job_line(w, at, &names)));
+                    let names = cached_names.get_or_insert_with(|| names(state));
+                    watches.fire_rule(r, &as_text(&w["agent"]), &format!("waits: {}", job_line(w, at, names)));
                 }
             }
         }
