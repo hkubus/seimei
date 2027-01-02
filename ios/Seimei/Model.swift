@@ -1102,10 +1102,13 @@ final class Model {
                         onPing: {
                             clock.touch()
                         },
-                        onEvent: { [weak self] ev in
+                        onEvents: { [weak self] evs in
                             clock.touch()
                             await MainActor.run {
-                                self?.handleEvent(ev)
+                                guard let self else { return }
+                                for ev in evs {
+                                    self.handleEvent(ev)
+                                }
                             }
                         }
                     )

@@ -154,43 +154,49 @@ public struct Api {
     }
 
     /// Reads the server's SSE stream (`api/stream?after=...`) in strict FIFO order until it closes or is cancelled.
+    /// Each chunk's events arrive together in one batch so replay bursts take one actor hop per chunk.
     public func stream(
         after: Int64,
         onOpen: @Sendable () async -> Void,
         onPing: (@Sendable () -> Void)? = nil,
-        onEvent: @Sendable ([String: Any]) async -> Void
+        onEvents: @Sendable ([[String: Any]]) async -> Void
     ) async throws {
         // Server sends a ping every 15s; 45s detects a silent half-open TCP drop quickly.
         var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         #if !canImport(FoundationNetworking)
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw ApiError.network("No answer")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw ApiError.of(status: http.statusCode, body: Data())
-        }
+        let reader = SSEChunkReader()
+        let chunks = try await reader.open(request)
         await onOpen()
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            if line.hasPrefix("data:") {
-                let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                // Drop keepalive pings on the stream task so they never wake the main actor.
-                if payload == #"{"type":"ping"}"# {
+        var framer = SSEFramer()
+        var batch: [[String: Any]] = []
+        func deliver(_ frames: [SSEFrame]) async {
+            batch.removeAll(keepingCapacity: true)
+            for frame in frames {
+                switch frame {
+                case .ping:
                     onPing?()
-                    continue
-                }
-                if let data = payload.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                case .data(let payload):
+                    guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+                        continue
+                    }
                     if (obj["type"] as? String) == "ping" {
                         onPing?()
                         continue
                     }
-                    await onEvent(obj)
+                    batch.append(obj)
                 }
             }
+            if !batch.isEmpty {
+                await onEvents(batch)
+            }
         }
+        for try await chunk in chunks {
+            try Task.checkCancellation()
+            await deliver(framer.append(chunk))
+        }
+        try Task.checkCancellation()
+        await deliver(framer.finish())
         #else
         throw ApiError.network("SSE streaming requires Apple URLSession")
         #endif
