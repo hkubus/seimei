@@ -1,6 +1,6 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
 import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, plural, scrollToBottom, cancelScrollToBottom } from './util.js';
-import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive } from './chat.js';
+import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive, finalizeLive } from './chat.js';
 import { sentDictated } from './mic.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
@@ -1177,11 +1177,57 @@ function openPageMsgMenu(msg) {
 
 // ---------- live token streaming on #spage ----------
 
+const PAGE_STREAM_FLUSH_MS = 50;
+
+function blankPageLive() {
+  return { node: null, text: '', frozenAt: 0, frozenNodes: 0, consumed: 0, openCode: null, raf: 0, timer: 0, lastFlush: 0, dirty: false };
+}
+
 function clearPageLive() {
   if (!P?.live) return;
   if (P.live.raf) cancelAnimationFrame(P.live.raf);
+  if (P.live.timer) clearTimeout(P.live.timer);
   P.live.node?.remove();
-  P.live = { node: null, text: '', frozenAt: 0, frozenNodes: 0, raf: 0 };
+  P.live = blankPageLive();
+}
+
+function flushPageLive(p) {
+  if (P !== p) return;
+  const live = p.live;
+  live.raf = 0;
+  live.timer = 0;
+  live.dirty = false;
+  live.lastFlush = performance.now();
+  if (!live.node) return;
+  richLive(live);
+  stick();
+}
+
+function schedulePageLive(p) {
+  const live = p.live;
+  live.dirty = true;
+  if (document.hidden || live.raf || live.timer) return;
+  const wait = Math.max(0, PAGE_STREAM_FLUSH_MS - (performance.now() - (live.lastFlush || 0)));
+  if (wait <= 4) {
+    live.raf = requestAnimationFrame(() => flushPageLive(p));
+  } else {
+    live.timer = setTimeout(() => {
+      live.timer = 0;
+      if (!document.hidden && live.dirty && !live.raf) live.raf = requestAnimationFrame(() => flushPageLive(p));
+    }, wait);
+  }
+}
+
+function takePageLive(ev) {
+  const p = P;
+  if (!p || p.kind !== 'worker' || !p.live?.node) return null;
+  if (ev.type !== 'assistant' || ev.command) return null;
+  if (ev.worker != null && ev.worker !== p.id) return null;
+  const live = p.live;
+  p.live = blankPageLive();
+  const node = finalizeLive(live, ev.text || '');
+  if (node && ev.t != null) node.dataset.t = ev.t;
+  return node;
 }
 
 export function sheetDelta(ev) {
@@ -1193,15 +1239,7 @@ export function sheetDelta(ev) {
     P.thread.insertBefore(P.live.node, anchor);
   }
   P.live.text += ev.text;
-  if (!P.live.raf) {
-    const p = P;
-    p.live.raf = requestAnimationFrame(() => {
-      if (P !== p || !p.live.node) return;
-      p.live.raf = 0;
-      richLive(p.live);
-      stick();
-    });
-  }
+  schedulePageLive(P);
 }
 
 // ---------- the timeline ----------
@@ -1235,7 +1273,7 @@ function resetTimeline() {
   P.older.disabled = false;
   P.empty = el('div', 'note', 'Nothing yet');
   P.thread.append(P.older, P.empty);
-  P.renderer = new Renderer(P.thread);
+  P.renderer = new Renderer(P.thread, null, { consumeLive: (ev) => takePageLive(ev) });
   P.byId = new Map();
   P.raw = [];
   P.last = 0;
@@ -1246,6 +1284,26 @@ function resetTimeline() {
   P.thread.append(...P.pending);
   syncLiveTick();
   syncPageJump();
+}
+
+function trimPageDom() {
+  if (!P) return false;
+  const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
+  if (!keepIds.size) return false;
+  let removed = false;
+  let cur = P.thread.firstElementChild;
+  while (cur) {
+    const next = cur.nextElementSibling;
+    const id = cur.dataset?.id || '';
+    if (id && !keepIds.has(id)) {
+      unobserveClips(cur);
+      unobserveCharts(cur);
+      cur.remove();
+      removed = true;
+    }
+    cur = next;
+  }
+  return removed;
 }
 
 function add(events, reset = false) {
@@ -1299,20 +1357,7 @@ function add(events, reset = false) {
         const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
         for (const k of P.byId.keys()) if (!keepIds.has(k)) P.byId.delete(k);
       }
-      if (!P.loadedEarlier && P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) {
-        const keepEvents = P.raw;
-        resetTimeline();
-        for (const ev of keepEvents) {
-          if (ev.id != null) P.byId.set(String(ev.id), ev);
-          if (typeof ev.id === 'number') {
-            P.last = Math.max(P.last, ev.id);
-            P.firstId = P.firstId ? Math.min(P.firstId, ev.id) : ev.id;
-          }
-          P.renderer.add(ev);
-        }
-        if (keepEvents.length) P.empty?.remove();
-        P.raw = keepEvents;
-      }
+      if (!P.loadedEarlier && P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) trimPageDom();
     }
   }
   if (fresh.some((ev) => /^(assistant|tool|update|system|approval)$/.test(ev.type))) clearPageLive();
@@ -1431,6 +1476,7 @@ document.addEventListener('visibilitychange', () => {
     pollTimer = 0;
     return;
   }
+  if (P?.live?.dirty) schedulePageLive(P);
   if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) refreshRelativeTimes(page);
   // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
   if (S.online) refreshPage();
@@ -1814,8 +1860,8 @@ function build(kind, id, row) {
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', main, thread, older, jump: jumpBtn, foot, form, live: { node: null, text: '', frozenAt: 0, frozenNodes: 0, raf: 0 }, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
-    files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', main, thread, older, jump: jumpBtn, foot, form, live: blankPageLive(), empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+    files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread, null, { consumeLive: (ev) => takePageLive(ev) }), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
     stopping: false, stopTimer: 0, draftTimer: 0 };
 
   restorePageDraft();

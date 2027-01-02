@@ -388,7 +388,7 @@ export function renderDrawer() {
   setOn(d.files, tab === 'files' && !hasOpen);
   parts.push(d.files);
   syncChildren(list, parts);
-  syncDrawerFade();
+  syncDrawerFadeSoon();
 
   const w = primaryUsageWindow(S.usage);
   const pct = w ? Math.min(Math.max(Number(w.utilization || 0) * 100, 0), 100) : 0;
@@ -411,6 +411,14 @@ export function renderDrawer() {
 function syncDrawerFade() {
   const more = list.scrollHeight - list.scrollTop - list.clientHeight > 6;
   list.classList.toggle('has-more', more);
+}
+let drawerFadeFrame = 0;
+function syncDrawerFadeSoon() {
+  if (drawerFadeFrame) return;
+  drawerFadeFrame = requestAnimationFrame(() => {
+    drawerFadeFrame = 0;
+    syncDrawerFade();
+  });
 }
 list.addEventListener('scroll', syncDrawerFade, { passive: true });
 addEventListener('resize', syncDrawerFade);

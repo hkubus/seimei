@@ -506,9 +506,9 @@ body.offline .composer { opacity: .5; pointer-events: none; }
 .btn.text.danger { color: var(--error); }
 .btn:disabled { opacity: .5; pointer-events: none; }
 .btn.busy .loader { position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; }
-.btn.busy .loader > i { width: 20px; height: 20px; --loader-bg: var(--on-primary); --loader-img: var(--loader-on-primary); }
-.btn.tonal.busy .loader > i { --loader-bg: var(--on-tonal); --loader-img: var(--loader-on-tonal); }
-.btn.text.busy .loader > i { --loader-bg: var(--primary); --loader-img: var(--loader-primary); }
+.btn.busy .loader > i { width: 20px; height: 20px; --loader-bg: var(--on-primary); }
+.btn.tonal.busy .loader > i { --loader-bg: var(--on-tonal); }
+.btn.text.busy .loader > i { --loader-bg: var(--primary); }
 body.login { display: grid; place-items: center; grid-template-rows: 1fr; padding: 24px 16px; }
 body.login > main { grid-row: 1; }
 .signin { width: 100%; max-width: 360px; display: flex; flex-direction: column; align-items: stretch; gap: 14px; text-align: center; animation: rise var(--spring-ms) var(--spring); }

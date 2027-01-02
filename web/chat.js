@@ -8,9 +8,12 @@ import * as sheetMod from './sheet.js';
 const { sheet, showSheet, closeSheet } = sheetMod;
 import { artifactCard } from './artifact.js';
 import { sentDictated } from './mic.js';
-import { tintLoader } from './loader.js';
 import { createOffscreenPing } from './ping.js';
 import { swarmPill, swarmTrajRow, swarmEvent } from './swarms.js';
+
+const tintLoader = (node, color) => {
+  if (node && color) node.style.setProperty('--loader-bg', color);
+};
 
 const log = $('log');
 const thread = $('thread');
@@ -558,19 +561,53 @@ const drawnKey = (n) => `${n.classList[0]} ${n.tagName} ${n.dataset.src ?? n.tex
 
 // Markdown into [node], with its charts and maths drawn; [live] is a reply still streaming.
 // Charts and formulas already drawn in [node] stay where the new text has them unchanged: a streaming reply redraws every frame.
-function rich(node, text, live = false) {
+function restoreDrawnNodes(node, drawn) {
+  if (!drawn.size) return;
+  for (const n of node.querySelectorAll('.chart[data-src], .tex')) {
+    const key = drawnKey(n);
+    if (!drawn.has(key)) continue;
+    n.replaceWith(drawn.get(key));
+    drawn.delete(key);
+  }
+  for (const leftover of drawn.values()) unobserveCharts(leftover);
+}
+
+function richContent(node, text, live = false) {
   const drawn = new Map([...node.querySelectorAll('.chart.drawn, .tex[data-src]')].map((n) => [drawnKey(n), n]));
   node.innerHTML = md(text, live);
-  if (drawn.size) {
-    for (const n of node.querySelectorAll('.chart[data-src], .tex')) {
-      const key = drawnKey(n);
-      if (!drawn.has(key)) continue;
-      n.replaceWith(drawn.get(key));
-      drawn.delete(key);
-    }
-  }
+  restoreDrawnNodes(node, drawn);
   drawCharts(node);
   drawMaths(node);
+}
+
+function rich(node, text, live = false) {
+  richContent(node, text, live);
+}
+
+// The same body update for assistant messages that carry header and footer controls.
+function renderAssistantBody(node, text) {
+  const head = [...node.querySelectorAll(':scope > .msg-tag, :scope > .re, :scope > .turn-trace')];
+  const tail = [...node.querySelectorAll(':scope > .rbtn, :scope > .reply-btn, :scope > .time')];
+  richContent(node, text || '');
+  for (let i = head.length - 1; i >= 0; i--) node.prepend(head[i]);
+  for (const n of tail) node.append(n);
+}
+
+// A streaming tail that is one open plain code block, for appending text without reparsing the fence.
+function openCodeFence(src) {
+  const norm = src.replace(/\r\n?/g, '\n');
+  const lines = norm.split('\n');
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i++;
+  if (i >= lines.length) return null;
+  const m = lines[i].match(/^\s*(```|~~~)\s*([\w-]*)/);
+  if (!m || m[2] === 'chart' || m[2] === 'math') return null;
+  const body = [];
+  for (i++; i < lines.length; i++) {
+    if (lines[i].trim().startsWith(m[1])) return null;
+    body.push(lines[i]);
+  }
+  return { info: m[2], body: body.join('\n') };
 }
 
 // Incremental markdown update for a streaming bubble: completed top-level blocks are appended once and left untouched.
@@ -578,6 +615,18 @@ function richLive(s) {
   const node = s.node;
   if (!node) return;
   const tailSrc = s.text.slice(s.frozenAt || 0);
+  const open = openCodeFence(tailSrc);
+  if (open && s.openCode && s.openCode.block.parentNode === node && s.openCode.block === node.lastElementChild) {
+    if (open.body.startsWith(s.openCode.body)) {
+      const c = s.openCode.code;
+      const first = c.firstChild;
+      if (first && !first.nextSibling && first.nodeType === 3) first.appendData(open.body.slice(s.openCode.body.length));
+      else c.textContent = open.body;
+      s.openCode.body = open.body;
+      return;
+    }
+  }
+  s.openCode = null;
   const { norm, blocks } = mdBlocks(tailSrc, true);
   // Keep the last block (and an immediately preceding list that a next token could continue) mutable.
   let freezeCount = Math.max(0, blocks.length - 1);
@@ -593,15 +642,6 @@ function richLive(s) {
     if (ch.matches('.chart.drawn, .tex[data-src]')) drawn.set(drawnKey(ch), ch);
     for (const n of ch.querySelectorAll('.chart.drawn, .tex[data-src]')) drawn.set(drawnKey(n), n);
   }
-  const restoreDrawn = (frag) => {
-    if (!drawn.size) return;
-    for (const n of frag.querySelectorAll('.chart[data-src], .tex')) {
-      const key = drawnKey(n);
-      if (!drawn.has(key)) continue;
-      n.replaceWith(drawn.get(key));
-      drawn.delete(key);
-    }
-  };
 
   // Drop old mutable tail nodes; frozen nodes stay untouched in the DOM.
   while (node.childNodes.length > keepFrom) node.lastChild.remove();
@@ -611,7 +651,7 @@ function richLive(s) {
     for (let i = 0; i < freezeCount; i++) frozenHtml += blocks[i].html;
     tpl.innerHTML = frozenHtml;
     const frag = tpl.content;
-    restoreDrawn(frag);
+    restoreDrawnNodes(frag, drawn);
     const added = frag.childNodes.length;
     appendRich(node, frag, frozenHtml);
     s.frozenNodes = keepFrom + added;
@@ -619,6 +659,7 @@ function richLive(s) {
     const consumed = blocks[freezeCount - 1].endChar;
     s.text = norm.slice(consumed);
     s.frozenAt = 0;
+    s.consumed = (s.consumed || 0) + consumed;
   }
 
   let liveHtml = '';
@@ -626,10 +667,57 @@ function richLive(s) {
   if (liveHtml) {
     tpl.innerHTML = liveHtml;
     const frag = tpl.content;
-    restoreDrawn(frag);
+    restoreDrawnNodes(frag, drawn);
     appendRich(node, frag, liveHtml);
   }
   for (const leftover of drawn.values()) unobserveCharts(leftover);
+  if (open) {
+    const block = node.lastElementChild;
+    if (block?.classList.contains('code-block')) {
+      const code = block.querySelector('pre > code');
+      if (code) s.openCode = { block, code, body: open.body };
+    }
+  }
+}
+
+// Finalizes a streaming bubble at turn end: only the mutable tail is reparsed, then the node is reused.
+function finalizeLive(s, text) {
+  const node = s.node;
+  if (!node) return null;
+  if (s.frame) cancelAnimationFrame(s.frame);
+  if (s.timer) clearTimeout(s.timer);
+  node.classList.remove('live');
+  node.hidden = false;
+  const frozen = s.frozenNodes || 0;
+  const drawn = new Map();
+  for (let i = frozen; i < node.childNodes.length; i++) {
+    const ch = node.childNodes[i];
+    if (ch.nodeType !== 1) continue;
+    if (ch.matches('.chart.drawn, .tex[data-src]')) drawn.set(drawnKey(ch), ch);
+    for (const n of ch.querySelectorAll('.chart.drawn, .tex[data-src]')) drawn.set(drawnKey(n), n);
+  }
+  while (node.childNodes.length > frozen) node.lastChild.remove();
+  const norm = String(text || '').replace(/\r\n?/g, '\n');
+  const html = md(norm.slice(s.consumed || 0), false);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const frag = tpl.content;
+  restoreDrawnNodes(frag, drawn);
+  appendRich(node, frag, html);
+  for (const leftover of drawn.values()) unobserveCharts(leftover);
+  s.openCode = null;
+  return node;
+}
+
+function consumeMainLive(ev, lane) {
+  const s = streams.get('main');
+  if (!s || !s.node) return null;
+  if (s.lane !== lane || (ev.lane === 't' ? 't' : 'c') !== lane) return null;
+  if (s.node.parentNode !== (lane === 't' ? traj : thread)) return null;
+  streams.delete('main');
+  const node = finalizeLive(s, ev.text || '');
+  if (node && ev.t != null) node.dataset.t = ev.t;
+  return node;
 }
 
 function appendRich(node, frag, html) {
@@ -1382,6 +1470,14 @@ function audioChip(f, from, ext) {
   let loading = false;
   let scrubbing = false;
   let pendingSeekRatio = null;
+  let blobUrl = null;
+
+  const releaseBlob = () => {
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl);
+      blobUrl = null;
+    }
+  };
 
   const setProgress = (cur, dur) => {
     const hasDur = Number.isFinite(dur) && dur > 0;
@@ -1403,7 +1499,9 @@ function audioChip(f, from, ext) {
       const raw = await res.blob();
       const mimeType = AUDIO_MIME[ext] || raw.type || 'application/octet-stream';
       const typed = raw.type === mimeType ? raw : new Blob([raw], { type: mimeType });
-      audio.src = URL.createObjectURL(typed);
+      releaseBlob();
+      blobUrl = URL.createObjectURL(typed);
+      audio.src = blobUrl;
       loaded = true;
       loading = false;
       if (autoplay) {
@@ -1473,6 +1571,7 @@ function audioChip(f, from, ext) {
   audio.addEventListener('pause', () => {
     loading = false;
     if (activeAudio === audio) activeAudio = null;
+    if (!card.isConnected) releaseBlob();
     setBtn('play');
   });
   audio.addEventListener('ended', () => {
@@ -1822,7 +1921,7 @@ function watchTrigText(baseWhy, updatedAt, count) {
 }
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, global = false, onRowEvent = null, onRowRemoved = null, consumeLive = null } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
@@ -1830,6 +1929,7 @@ export class Renderer {
     this.global = global;
     this.onRowEvent = onRowEvent;
     this.onRowRemoved = onRowRemoved;
+    this.consumeLive = consumeLive;
     this.completed = completed || new Map();
     this.pendingDone = pendingDone || new Map();
     this.watchMessages = watchMessages || new Map();
@@ -1958,21 +2058,8 @@ export class Renderer {
   }
 
   setAssistantContent(node, text, t, rootId) {
-    const tag = node.querySelector(':scope > .msg-tag');
-    const re = node.querySelector(':scope > .re');
-    const trace = node.querySelector(':scope > .turn-trace');
-    const rbtn = node.querySelector(':scope > .rbtn');
-    const replyBtn = node.querySelector(':scope > .reply-btn');
     const timeEl = node.querySelector(':scope > .time');
-    unobserveCharts(node);
-    node.innerHTML = md(text || '');
-    drawCharts(node);
-    drawMaths(node);
-    if (trace) node.prepend(trace);
-    if (re) node.prepend(re);
-    if (tag) node.prepend(tag);
-    if (rbtn) node.append(rbtn);
-    if (replyBtn) node.append(replyBtn);
+    renderAssistantBody(node, text || '');
     if (t) node.dataset.t = String(t);
     if (timeEl) {
       if (t) timeEl.textContent = clock(t);
@@ -2404,20 +2491,7 @@ export class Renderer {
     }
     if (ev.type === 'assistant' && hit.node) {
       if (ev.text) said.set(ev.id, ev.text);
-      const tag = hit.node.querySelector(':scope > .msg-tag');
-      const re = hit.node.querySelector(':scope > .re');
-      const trace = hit.node.querySelector(':scope > .turn-trace');
-      const rbtn = hit.node.querySelector(':scope > .rbtn');
-      const replyBtn = hit.node.querySelector(':scope > .reply-btn');
-      unobserveCharts(hit.node);
-      hit.node.innerHTML = md(ev.text || '');
-      drawCharts(hit.node);
-      drawMaths(hit.node);
-      if (trace) hit.node.prepend(trace);
-      if (re) hit.node.prepend(re);
-      if (tag) hit.node.prepend(tag);
-      if (rbtn) hit.node.append(rbtn);
-      if (replyBtn) hit.node.append(replyBtn);
+      renderAssistantBody(hit.node, ev.text || '');
       if (quotable.has(ev.id)) quotable.get(ev.id).text = ev.text || '';
       this.onRowEvent?.({ node: hit.node, id: ev.id, kind: 'updated' });
       return true;
@@ -2624,7 +2698,8 @@ export class Renderer {
         const trig = this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
         userStart ??= trig;
       }
-      const node = this.put(message(ev), { before: hoist ? hoist.start : this.before });
+      const adopted = ev.type === 'assistant' && !ev.command ? this.consumeLive?.(ev) : null;
+      const node = this.put(adopted || message(ev), { before: hoist ? hoist.start : this.before });
       userStart ??= node;
       if (ev.type === 'assistant' && ev.id != null) {
         const entry = {
@@ -2778,8 +2853,9 @@ export const main = new Renderer(thread, null, {
   global: true,
   onRowEvent: (info) => { if (liveRowEvents) liveRowEvents.push(info); },
   onRowRemoved: (node) => offscreenPing.removeNode(node),
+  consumeLive: (ev) => consumeMainLive(ev, 'c'),
 });
-const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
+const trail = new Renderer(traj, null, { lane: 't', asks, global: true, consumeLive: (ev) => consumeMainLive(ev, 't') });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat leaves it out.
 function route(ev, chat = main, t = trail) {
@@ -2955,7 +3031,7 @@ export function onDelta(text, lane, re = null) {
     node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     const stick = pinned;
     const liveRe = typeof re === 'number' && re > 0 ? re : null;
-    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes: 0 };
+    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes: 0, consumed: 0, openCode: null };
     streams.set(streamKey, s);
     if (lane !== 't' && liveRe) {
       const before = main.hoistTarget(liveRe)?.start
@@ -2978,6 +3054,17 @@ export function onDelta(text, lane, re = null) {
 
 const MAX_DOM = 600;
 const TRIM_TO = 450;
+
+function releaseMedia(root) {
+  if (!root) return;
+  const media = root.matches?.('audio[src^="blob:"], video[src^="blob:"]')
+    ? [root]
+    : root.querySelectorAll?.('audio[src^="blob:"], video[src^="blob:"]') || [];
+  for (const m of media) {
+    URL.revokeObjectURL(m.src);
+    m.removeAttribute('src');
+  }
+}
 
 function trimLane(box) {
   if (box.childElementCount <= MAX_DOM) return false;
@@ -3002,6 +3089,7 @@ function trimLane(box) {
       offscreenPing.removeNode(cur);
       unobserveClips(cur);
       unobserveCharts(cur);
+      releaseMedia(cur);
       cur.remove();
       removed = true;
     }
@@ -3030,6 +3118,7 @@ function trimLiveDom() {
 
 export function finishReplay() {
   trimLiveDom();
+  hello();
   if (pinned || nearBottom()) toBottom();
 }
 
@@ -3047,10 +3136,8 @@ export function addEvent(ev, replaying = false) {
   }
   if (ev.id != null && (main.hasSeen(ev.id) || trail.hasSeen(ev.id))) return false;
   // The user's own message always comes into view, even sent while scrolled up.
-  const stick = nearBottom() || ev.type === 'user';
-  if (ev.type === 'assistant' && !ev.command) {
-    clearLive('main');
-  }
+  const stick = replaying ? false : (nearBottom() || ev.type === 'user');
+  const liveClear = ev.type === 'assistant' && !ev.command;
   const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
     ? thread.querySelector(':scope > .msg.user.pending')
     : null;
@@ -3059,9 +3146,10 @@ export function addEvent(ev, replaying = false) {
   let editedInPlace = false;
   try {
     route(ev);
+    if (liveClear && streams.has('main')) clearLive('main');
     editedInPlace = liveRowEvents.some((info) => info.inPlace);
     appendLiveNodes();
-    hello();
+    if (!replaying) hello();
     if (stick) {
       if (!replaying) trimLiveDom();
       toBottom();
@@ -3212,7 +3300,7 @@ let loadingOlder = false;
 
 export function resetChat() {
   clearLive();
-  offscreenPing.clear?.();
+  offscreenPing.dismiss?.();
   asks.clear();
   completedTurns.clear();
   pendingDoneTurns.clear();
@@ -3232,6 +3320,7 @@ export function resetChat() {
       if (!keep) {
         unobserveCharts(cur);
         unobserveClips(cur);
+        releaseMedia(cur);
         cur.remove();
       }
       cur = next;
@@ -3258,11 +3347,13 @@ export function resetChatView({ threadId = null, events = [], state = null, from
     node.remove();
   }
   pending.clear();
-  offscreenPing.clear?.();
+  offscreenPing.dismiss?.();
   unobserveCharts(thread);
   unobserveCharts(traj);
   unobserveClips(thread);
   unobserveClips(traj);
+  releaseMedia(thread);
+  releaseMedia(traj);
   thread.replaceChildren(older);
   traj.replaceChildren(olderT, $('traj-empty'));
   asks.clear();
@@ -3585,7 +3676,7 @@ let slashItems = [];
 let slashActive = 0;
 let slashDismissed = null;
 
-export { richLive };
+export { richLive, finalizeLive };
 
 export function setCommands(list) {
   slashCommands = Array.isArray(list)

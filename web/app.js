@@ -17,10 +17,10 @@ import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
 import { artifactOpen, closeArtifact } from './artifact.js';
 import { tableModalOpen, closeTableModal } from './table-ui.js';
 import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
-import { initLoader } from './loader.js';
 
 let lastPresence = '';
 let replayingReset = false;
+let catchingUp = false;
 let commandsLoaded = false;
 let commandsInFlight = null;
 let commandsThread = null;
@@ -451,6 +451,15 @@ function chrome() {
 }
 hooks.chrome = chrome;
 
+let chromeFrame = 0;
+function chromeSoon() {
+  if (chromeFrame) return;
+  chromeFrame = requestAnimationFrame(() => {
+    chromeFrame = 0;
+    chrome();
+  });
+}
+
 let renderFrame = 0;
 function renderSoon() {
   if (renderFrame) return;
@@ -477,20 +486,22 @@ function handle(ev) {
     if (mainCache.raw.length > 2 * KEEP_CHAT) mainCache.raw = mainCache.raw.slice(-KEEP_CHAT);
     trackMainApproval(ev);
     saveMainChat();
+    const replaying = replayingReset || catchingUp;
     if (S.activeThread === null) {
-      addEvent(ev, replayingReset);
-      if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+      addEvent(ev, replaying);
+      if (!replaying && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
         S.unread = (S.unread || 0) + 1;
       }
       renderSoon();
     } else {
-      if (!replayingReset && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+      if (!replaying && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
         S.unread = (S.unread || 0) + 1;
       }
-      chrome();
+      chromeSoon();
     }
   } else if (ev.type === 'reset') {
     replayingReset = true;
+    catchingUp = true;
     mainCache.lastId = 0;
     mainCache.raw = [];
     mainCache.openApprovals.clear();
@@ -498,9 +509,11 @@ function handle(ev) {
     saveMainChat();
     render();
   } else if (ev.type === 'state') {
-    if (replayingReset) {
+    if (replayingReset || catchingUp) {
+      const wasReset = replayingReset;
       replayingReset = false;
-      if (S.activeThread === null) finishReplay();
+      catchingUp = false;
+      if (!wasReset || S.activeThread === null) finishReplay();
     }
     mainCache.session = ev;
     if (S.activeThread === null) {
@@ -513,6 +526,7 @@ function handle(ev) {
   } else if (ev.type === 'workers') {
     setWorkers(ev);
   } else if (ev.type === 'w') {
+    const replaying = replayingReset || catchingUp;
     const isThread = S.activeThread === ev.worker || Boolean(findThread(ev.worker)) || threadCache.has(ev.worker);
     if (isThread) {
       const inner = ev.ev;
@@ -525,13 +539,13 @@ function handle(ev) {
             if (entry.raw.length > 2 * KEEP_CHAT) entry.raw = entry.raw.slice(-KEEP_CHAT);
             saveThreadChat(ev.worker, entry);
             if (S.activeThread === ev.worker) {
-              addEvent(inner);
+              addEvent(inner, replaying);
               renderSoon();
               threadSeenSoon(ev.worker, inner.id);
             }
           }
         } else if (S.activeThread === ev.worker) {
-          addEvent(inner);
+          addEvent(inner, replaying);
           renderSoon();
         }
       }
@@ -589,6 +603,23 @@ let watchdogTimer = 0;
 let hideTimer = 0;
 let presenceTimer = 0;
 let connGen = 0;
+let sseQueue = [];
+let sseFrame = 0;
+let bootOpenRefresh = false;
+function flushSse() {
+  if (sseFrame) {
+    cancelAnimationFrame(sseFrame);
+    sseFrame = 0;
+  }
+  if (!sseQueue.length) return;
+  const batch = sseQueue;
+  sseQueue = [];
+  for (const ev of batch) handle(ev);
+}
+function queueEvent(ev) {
+  sseQueue.push(ev);
+  if (!sseFrame) sseFrame = requestAnimationFrame(() => { sseFrame = 0; flushSse(); });
+}
 // Set once the page has its history (or the kept chat): before that, a stream from id 0 would replay the whole log.
 let ready = false;
 let awayTimer = 0;
@@ -675,11 +706,15 @@ function connect() {
   es.onopen = () => {
     if (gen !== connGen) return;
     replayingReset = false;
+    catchingUp = true;
     retryDelay = 2000;
     // The board's changes while away went by on the stream: refresh now if the Tasks page is visible.
     if (S.tab === 'tasks') loadTasks();
-    refreshPage();
-    refreshActiveThread();
+    if (bootOpenRefresh) bootOpenRefresh = false;
+    else {
+      refreshPage();
+      refreshActiveThread();
+    }
     S.online = true;
     S.awaySince = null;
     lastSeen = Date.now();
@@ -692,7 +727,7 @@ function connect() {
     if (gen !== connGen) return;
     lastSeen = Date.now();
     resetWatchdog();
-    handle(JSON.parse(e.data));
+    queueEvent(JSON.parse(e.data));
   };
   es.onerror = () => {
     if (gen !== connGen) return;
@@ -772,6 +807,7 @@ document.addEventListener('visibilitychange', () => {
   // A hidden or unfocused page is away: browser or desktop notifications take over until it is focused again.
   sendPresence(true);
   if (document.hidden) {
+    flushSse();
     keep.flush();
     clearWatchdog();
     clearTimeout(retryTimer);
@@ -840,7 +876,6 @@ async function start() {
   }
   const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
   account();
-  getJSON('api/hello').then(setHello);
   let res = await fetch(url).catch(() => null);
   // Nothing kept and no history yet (the server asleep, the phone offline): back off until it comes.
   let startWait = 2000;
@@ -852,11 +887,19 @@ async function start() {
     res = await fetch(url).catch(() => null);
   }
   if (res?.status === 401) return location.reload();
-  const r = res?.ok ? await res.json() : null;
+  let r = res?.ok ? await res.json() : null;
   if (r && kept?.length && (r.last < mainCache.lastId || r.last - mainCache.lastId > KEEP_CHAT)) {
-    // Further behind than the chat keeps (or another server's log): the replay would replace it all, so start from the server's copy. The app does the same.
+    // Further behind than the chat keeps (or another server's log): load the server tail in place instead of rebooting the page.
     keep.drop('chat');
-    return location.reload();
+    const fresh = await fetch('api/history?limit=200').then((x) => (x.ok ? x.json() : null)).catch(() => null);
+    if (fresh) {
+      r = fresh;
+      mainCache.raw = r.events;
+      mainCache.lastId = r.last;
+      rebuildMainApprovals();
+      if (S.activeThread === null) resetChatView({ threadId: null, events: r.events, state: r.state, fromCache: false });
+      saveMainChat();
+    }
   }
   if (r) {
     if (r.name) applyBrand(r.name);
@@ -887,9 +930,9 @@ async function start() {
   if (isDeep) openFromHash(hash);
   render();
   ready = true;
+  bootOpenRefresh = isDeep;
   connect();
 }
 
 initTheme();
-initLoader();
 start();
