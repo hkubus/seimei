@@ -81,8 +81,8 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `heygen_key_file` | `~/.config/heygen/api_key` | the HeyGen API key |
 | | `heygen_url` | `https://api.heygen.com` | HeyGen's API |
 | | `tts_fallback` | `true` | fall back to HeyGen or OpenRouter when primary TTS fails |
-| | `end_finished_ms` | 1200 | the silence that ends a turn whose words sound finished |
-| | `end_trailing_ms` | 2500 | the silence that ends a turn whose words trail off |
+| | `end_finished_ms` | 1100 | the silence that ends a turn whose words sound finished |
+| | `end_trailing_ms` | 2000 | the silence that ends a turn whose words trail off |
 | | `near_db` | 15 | how far under the user's level speech is someone else's |
 | | `floor_db` | -60 | the least level of the user's voice, in dBFS |
 | | `key_file` | `~/.config/phonic/api_key` | the Phonic API key |

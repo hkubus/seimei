@@ -161,23 +161,36 @@ impl Tts {
         }
         for url in urls {
             tokio::spawn(async move {
-                let _ = crate::util::http_client().get(url).timeout(Duration::from_secs(5)).send().await;
+                if let Ok(r) = crate::util::http_client().get(url).timeout(Duration::from_secs(5)).send().await {
+                    let _ = r.bytes().await;
+                }
             });
         }
     }
 
     /// The text as PCM16 mono at RATE, normalized for voice-call audibility, and who spoke it: Google Gemini TTS when set and not resting, then HeyGen, else OpenRouter.
     pub async fn speak(&self, text: &str) -> Result<(Vec<u8>, By), String> {
-        let (pcm, by) = self.speak_raw(text).await?;
-        Ok((normalize_pcm(&pcm), by))
+        let mut pcm = Vec::new();
+        let by = self.speak_chunked(text, |_, part| pcm.extend_from_slice(&part)).await?;
+        Ok((pcm, by))
     }
 
-    async fn speak_raw(&self, text: &str) -> Result<(Vec<u8>, By), String> {
+    /// Streams normalized PCM16 chunks as each provider produces them; a provider without streaming emits one chunk at the end.
+    pub async fn speak_chunked<F>(&self, text: &str, mut emit: F) -> Result<By, String>
+    where
+        F: FnMut(By, Vec<u8>) + Send,
+    {
         if let Some(g) = &self.google {
             let resting = self.google_rest.lock().unwrap().is_some_and(|until| Instant::now() < until);
             if !resting {
                 match self.google(g, text).await {
-                    Ok(pcm) => return Ok((pcm, By::Google)),
+                    Ok(pcm) => {
+                        let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&pcm))
+                            .await
+                            .map_err(|e| format!("tts normalize: {e}"))?;
+                        emit(By::Google, pcm);
+                        return Ok(By::Google);
+                    }
                     Err((e, rest)) => {
                         *self.google_rest.lock().unwrap() = Some(Instant::now() + rest);
                         if !self.fallback {
@@ -193,9 +206,9 @@ impl Tts {
         if let Some(h) = &self.heygen {
             let resting = self.rest.lock().unwrap().is_some_and(|until| Instant::now() < until);
             if !resting {
-                match self.heygen(h, text).await {
-                    Ok(pcm) => return Ok((pcm, By::HeyGen)),
-                    Err((e, rest)) => {
+                match self.heygen_chunked(h, text, &mut emit).await {
+                    Ok(by) => return Ok(by),
+                    Err((e, rest, emitted)) => {
                         *self.rest.lock().unwrap() = Some(Instant::now() + rest);
                         if !self.fallback {
                             return Err(format!("heygen: {e}"));
@@ -205,13 +218,21 @@ impl Tts {
                             self.voice,
                             rest.as_secs()
                         );
+                        if emitted {
+                            return Err(format!("heygen stream: {e}"));
+                        }
                     }
                 }
             } else if !self.fallback {
                 return Err("heygen rests after a failure".into());
             }
         }
-        Ok((self.openrouter(text).await?, By::OpenRouter))
+        let pcm = self.openrouter(text).await?;
+        let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&pcm))
+            .await
+            .map_err(|e| format!("tts normalize: {e}"))?;
+        emit(By::OpenRouter, pcm);
+        Ok(By::OpenRouter)
     }
 
     /// Direct Google Gemini TTS via `:generateContent`, decoded from WAV or 24 kHz PCM16 and resampled to 16 kHz mono.
@@ -258,25 +279,34 @@ impl Tts {
         }
         let v: Value = serde_json::from_str(&text_body).map_err(|e| (format!("reply: {e}"), REST_DOWN))?;
         let (data_b64, mime) = extract_google_audio(&v).ok_or_else(|| ("no audio in reply".into(), REST_DOWN))?;
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(data_b64)
-            .map_err(|e| (format!("base64: {e}"), REST_DOWN))?;
-        if raw.is_empty() {
-            return Err(("empty audio".into(), REST_DOWN));
-        }
-        // Gemini 3.8 TTS may return either RIFF WAV or raw 24 kHz linear PCM16.
-        if raw.len() >= 44 && &raw[..4] == b"RIFF" {
-            let parsed = crate::asr::google::parse_wav(&raw).map_err(|e| (e, REST_DOWN))?;
-            return Ok(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels));
-        }
-        let sr = rate(mime);
-        let samples: Vec<i16> = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        Ok(resample(&samples, sr, RATE).iter().flat_map(|s| s.to_le_bytes()).collect())
+        let (data_b64, mime) = (data_b64.to_string(), mime.to_string());
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (String, Duration)> {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(data_b64)
+                .map_err(|e| (format!("base64: {e}"), REST_DOWN))?;
+            if raw.is_empty() {
+                return Err(("empty audio".into(), REST_DOWN));
+            }
+            // Gemini 3.8 TTS may return either RIFF WAV or raw 24 kHz linear PCM16.
+            if raw.len() >= 44 && &raw[..4] == b"RIFF" {
+                let parsed = crate::asr::google::parse_wav(&raw).map_err(|e| (e, REST_DOWN))?;
+                return Ok(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels));
+            }
+            let sr = rate(&mime);
+            let samples: Vec<i16> = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+            Ok(resample(&samples, sr, RATE).iter().flat_map(|s| s.to_le_bytes()).collect())
+        })
+        .await
+        .map_err(|e| (format!("google tts: {e}"), REST_DOWN))?
     }
 
-    /// HeyGen's streaming speech, read whole: it ends a few tenths of a second after its first audio.
-    async fn heygen(&self, h: &HeyGen, text: &str) -> Result<Vec<u8>, (String, Duration)> {
-        let key = std::fs::read_to_string(&h.key_file).map_err(|e| (format!("no HeyGen key: {e}"), REST_REFUSED))?;
+    /// HeyGen's streaming speech: chunks at 16 kHz play as they arrive; other rates are resampled whole.
+    async fn heygen_chunked<F>(&self, h: &HeyGen, text: &str, emit: &mut F) -> Result<By, (String, Duration, bool)>
+    where
+        F: FnMut(By, Vec<u8>) + Send,
+    {
+        let key =
+            std::fs::read_to_string(&h.key_file).map_err(|e| (format!("no HeyGen key: {e}"), REST_REFUSED, false))?;
         let body = json!({"model": h.model, "voice_id": h.voice, "text": text,
             "output_format": {"encoding": "pcm", "sample_rate_hertz": RATE}});
         let send = crate::util::http_client()
@@ -285,8 +315,8 @@ impl Tts {
             .json(&body)
             .send();
         let r = match tokio::time::timeout(HEYGEN_FIRST, send).await {
-            Err(_) => return Err((format!("no answer in {} s", HEYGEN_FIRST.as_secs()), REST_DOWN)),
-            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
+            Err(_) => return Err((format!("no answer in {} s", HEYGEN_FIRST.as_secs()), REST_DOWN, false)),
+            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN, false)),
             Ok(Ok(r)) => r,
         };
         let status = r.status().as_u16();
@@ -298,21 +328,86 @@ impl Tts {
             .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
             .filter(|&r| r > 0)
             .unwrap_or(RATE);
-        let bytes = match tokio::time::timeout(Duration::from_secs(20), r.bytes()).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
-            Err(_) => return Err(("audio stalled".into(), REST_DOWN)),
-        };
         if !(200..300).contains(&status) || !ctype.starts_with("audio/") {
+            let bytes = match tokio::time::timeout(Duration::from_secs(20), r.bytes()).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => return Err((e.to_string(), REST_DOWN, false)),
+                Err(_) => return Err(("audio stalled".into(), REST_DOWN, false)),
+            };
             let body = String::from_utf8_lossy(&bytes);
             let why = format!("HTTP {status}: {}", crate::util::cut(&body, 200));
-            return Err((why, rest_for(Some(status), retry)));
+            return Err((why, rest_for(Some(status), retry), false));
         }
+        let mut r = r;
+        if rate == RATE {
+            let mut pending: Vec<u8> = Vec::new();
+            let mut odd: Option<u8> = None;
+            let mut emitted = false;
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(20), r.chunk()).await;
+                let chunk = match next {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => return Err((e.to_string(), REST_DOWN, emitted)),
+                    Err(_) => return Err(("audio stalled".into(), REST_DOWN, emitted)),
+                };
+                let mut slice: &[u8] = &chunk;
+                if let Some(prev) = odd.take() {
+                    if slice.is_empty() {
+                        odd = Some(prev);
+                        continue;
+                    }
+                    pending.extend_from_slice(&[prev, slice[0]]);
+                    slice = &slice[1..];
+                }
+                let even = slice.len() & !1;
+                pending.extend_from_slice(&slice[..even]);
+                if even < slice.len() {
+                    odd = Some(slice[even]);
+                }
+                if pending.len() >= 8192 {
+                    let block = std::mem::take(&mut pending);
+                    let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&block))
+                        .await
+                        .map_err(|e| (format!("heygen: {e}"), REST_DOWN, emitted))?;
+                    if !pcm.is_empty() {
+                        emit(By::HeyGen, pcm);
+                        emitted = true;
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let block = std::mem::take(&mut pending);
+                let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&block))
+                    .await
+                    .map_err(|e| (format!("heygen: {e}"), REST_DOWN, emitted))?;
+                if !pcm.is_empty() {
+                    emit(By::HeyGen, pcm);
+                    emitted = true;
+                }
+            }
+            if !emitted {
+                return Err(("no audio".into(), REST_DOWN, false));
+            }
+            return Ok(By::HeyGen);
+        }
+        let bytes = match tokio::time::timeout(Duration::from_secs(20), r.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err((e.to_string(), REST_DOWN, false)),
+            Err(_) => return Err(("audio stalled".into(), REST_DOWN, false)),
+        };
         if bytes.is_empty() {
-            return Err(("no audio".into(), REST_DOWN));
+            return Err(("no audio".into(), REST_DOWN, false));
         }
-        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        Ok(resample(&samples, rate, RATE).iter().flat_map(|s| s.to_le_bytes()).collect())
+        let pcm = tokio::task::spawn_blocking(move || {
+            let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+            let out: Vec<u8> = resample(&samples, rate, RATE).iter().flat_map(|s| s.to_le_bytes()).collect();
+            normalize_pcm(&out)
+        })
+        .await
+        .map_err(|e| (format!("heygen: {e}"), REST_DOWN, false))?;
+        emit(By::HeyGen, pcm);
+        Ok(By::HeyGen)
     }
 
     /// OpenRouter's speech, which returns its PCM (or WAV) whole and resamples to 16 kHz mono.
@@ -344,12 +439,20 @@ impl Tts {
             ));
         }
         if bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
-            let parsed = crate::asr::google::parse_wav(&bytes)?;
-            return Ok(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels));
+            return tokio::task::spawn_blocking(move || {
+                let parsed = crate::asr::google::parse_wav(&bytes)?;
+                Ok::<_, String>(crate::asr::google::to_16k_mono(parsed.pcm, parsed.sample_rate, parsed.channels))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         }
-        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-        let out = resample(&samples, rate(&ctype), RATE);
-        Ok(out.iter().flat_map(|s| s.to_le_bytes()).collect())
+        tokio::task::spawn_blocking(move || {
+            let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+            let out = resample(&samples, rate(&ctype), RATE);
+            out.iter().flat_map(|s| s.to_le_bytes()).collect()
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 }
 

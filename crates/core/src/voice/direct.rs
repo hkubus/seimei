@@ -59,7 +59,8 @@ enum Done {
     LiveFinal { turn: u64, text: String },
     LiveEnd { turn: u64 },
     LiveError { turn: u64, err: String },
-    Audio { epoch: u64, seq: u64, text: String, pcm: Vec<u8>, by: By, ms: u64 },
+    AudioChunk { epoch: u64, seq: u64, pcm: Vec<u8>, by: By },
+    AudioEnd { epoch: u64, seq: u64, text: String, by: By, ms: u64, error: bool },
     Context(Context),
 }
 
@@ -183,7 +184,8 @@ struct Play {
     out_seq: u64,
     queue: VecDeque<String>,
     rendering: usize,
-    rendered: BTreeMap<u64, (String, Vec<u8>, By)>,
+    texts: BTreeMap<u64, String>,
+    rendered: BTreeMap<u64, Rendered>,
     /// A reply's last piece by its seq: once that piece goes out, the page hears the reply ended.
     ends: BTreeMap<u64, String>,
     /// The page's live line has words: the next piece joins it after a space.
@@ -192,6 +194,14 @@ struct Play {
     /// What the user heard of the reply that plays, and of a reply they cut.
     heard: String,
     cut: Option<String>,
+}
+
+struct Rendered {
+    text: String,
+    pcm: Vec<u8>,
+    by: By,
+    started: bool,
+    done: bool,
 }
 
 struct Direct {
@@ -233,15 +243,41 @@ struct Direct {
 /// A comma, an ellipsis, no stop at all, or a last word such as "and", "like" or "um" trails off: the user may go on.
 pub fn finished(words: &str) -> bool {
     // Only joining words and fillers: speech recognition may put a stop after any fragment, and "what it's for." is finished.
-    const LEADS_ON: &str =
-        "and but so or like um uh uhm erm hmm mm because cause и а но или чтобы если потому типа ну э эм ээ мм";
     let w = words.trim();
     if w.ends_with("...") || w.ends_with('…') || !w.ends_with(['.', '!', '?']) {
         return false;
     }
     let last = w.rsplit(char::is_whitespace).next().unwrap_or("");
     let last: String = last.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    !LEADS_ON.split(' ').any(|x| x == last)
+    !leads_on(&last)
+}
+
+const LEADS_ON: &str =
+    "and but so or like um uh uhm erm hmm mm because cause и а но или чтобы если потому типа ну э эм ээ мм";
+const LIVE_LEADS_ON: &str = "and but so or like um uh uhm erm hmm mm because cause и а но или чтобы если потому типа ну э эм ээ мм \
+     to the a an of for in on with at by that this is are was were be been being have has had do does did \
+     can could would should will shall may might must my your our their its it we they he she i you";
+
+fn leads_on(word: &str) -> bool {
+    LEADS_ON.split(' ').any(|x| x == word)
+}
+
+fn live_leads_on(word: &str) -> bool {
+    LIVE_LEADS_ON.split(' ').any(|x| x == word)
+}
+
+/// Live partials often arrive without a final stop; a clause after a pause still ends a finished turn when it has at least two words and does not end on a word that leads on.
+fn live_clause_complete(words: &str) -> bool {
+    let w = words.trim();
+    if w.is_empty() || finished(w) {
+        return finished(w);
+    }
+    if w.ends_with(['.', '!', '?', ',', ';', ':', '…']) || w.ends_with("...") {
+        return false;
+    }
+    let last = w.rsplit(char::is_whitespace).next().unwrap_or("");
+    let last: String = last.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    !last.is_empty() && !live_leads_on(&last) && w.split_whitespace().count() >= 2
 }
 
 /// Words that are only fillers, such as "Mm. Um.": no turn, and no barge's words.
@@ -778,7 +814,20 @@ impl Direct {
                 }
                 self.words()
             };
-            if !words.is_empty() && finished(&words) { cfg.end_finished_ms } else { cfg.end_trailing_ms }
+            let complete = if self.turn.live.is_some() {
+                finished(&words) || live_clause_complete(&words)
+            } else {
+                finished(&words)
+            };
+            if words.is_empty() {
+                cfg.end_trailing_ms
+            } else if self.turn.live.is_some() && complete {
+                cfg.end_finished_ms.min(700)
+            } else if complete {
+                cfg.end_finished_ms
+            } else {
+                cfg.end_trailing_ms
+            }
         };
         if self.cutter.quiet_ms() >= ms {
             self.cutter.close();
@@ -818,6 +867,7 @@ impl Direct {
         self.play.epoch += 1;
         self.play.queue.clear();
         self.play.rendered.clear();
+        self.play.texts.clear();
         self.play.rendering = 0;
         self.play.out_seq = self.play.next_seq;
         for (_, text) in std::mem::take(&mut self.play.ends) {
@@ -1085,15 +1135,43 @@ impl Direct {
                 self.check_end();
                 self.maybe_send();
             }
-            Done::Audio { epoch, seq, text, pcm, by, ms } => {
+            Done::AudioChunk { epoch, seq, pcm, by } => {
+                if epoch != self.play.epoch {
+                    return;
+                }
+                let text = self.play.texts.get(&seq).cloned().unwrap_or_default();
+                let entry = self.play.rendered.entry(seq).or_insert_with(|| Rendered {
+                    text,
+                    pcm: Vec::new(),
+                    by,
+                    started: false,
+                    done: false,
+                });
+                entry.by = by;
+                entry.pcm.extend_from_slice(&pcm);
+                self.render();
+            }
+            Done::AudioEnd { epoch, seq, text, by, ms, error } => {
                 if epoch != self.play.epoch {
                     return;
                 }
                 self.play.rendering -= 1;
-                if pcm.is_empty() {
+                self.play.texts.remove(&seq);
+                let entry = self.play.rendered.entry(seq).or_insert_with(|| Rendered {
+                    text: text.clone(),
+                    pcm: Vec::new(),
+                    by,
+                    started: false,
+                    done: false,
+                });
+                if !entry.started {
+                    entry.text = text.clone();
+                }
+                entry.by = by;
+                entry.done = true;
+                if !error && entry.pcm.is_empty() && !entry.started {
                     eprintln!("seimei: voice: tts gave nothing for {:?} in {ms} ms", chars(&text, 60));
                 }
-                self.play.rendered.insert(seq, (text, pcm, by));
                 self.render();
             }
         }
@@ -1127,28 +1205,88 @@ impl Direct {
                 (self.s.v.clone(), self.done.clone(), self.play.epoch, self.play.next_seq, self.s.speed);
             self.play.next_seq += 1;
             self.play.rendering += 1;
+            self.play.texts.insert(seq, text.clone());
             tokio::spawn(async move {
                 let t0 = Instant::now();
-                let (pcm, by) = v.tts().speak(&text).await.unwrap_or_else(|e| {
-                    eprintln!("seimei: voice: tts: {e}");
-                    (vec![], By::OpenRouter)
-                });
-                let pcm = super::speech::stretch(&pcm, speed);
-                let _ = done.send(Done::Audio { epoch, seq, text, pcm, by, ms: t0.elapsed().as_millis() as u64 });
+                if (speed - 1.0).abs() < 0.01 {
+                    let chunk_done = done.clone();
+                    let mut emit = move |by: By, pcm: Vec<u8>| {
+                        let _ = chunk_done.send(Done::AudioChunk { epoch, seq, pcm, by });
+                    };
+                    let res = v.tts().speak_chunked(&text, &mut emit).await;
+                    let ms = t0.elapsed().as_millis() as u64;
+                    match res {
+                        Ok(by) => {
+                            let _ = done.send(Done::AudioEnd { epoch, seq, text, by, ms, error: false });
+                        }
+                        Err(e) => {
+                            eprintln!("seimei: voice: tts: {e}");
+                            let _ = done.send(Done::AudioEnd { epoch, seq, text, by: By::OpenRouter, ms, error: true });
+                        }
+                    }
+                } else {
+                    let mut pcm = Vec::new();
+                    let mut by = By::OpenRouter;
+                    let mut error = false;
+                    match v
+                        .tts()
+                        .speak_chunked(&text, |b, part| {
+                            by = b;
+                            pcm.extend_from_slice(&part);
+                        })
+                        .await
+                    {
+                        Ok(b) => by = b,
+                        Err(e) => {
+                            eprintln!("seimei: voice: tts: {e}");
+                            error = true;
+                            by = By::OpenRouter;
+                        }
+                    }
+                    let pcm = tokio::task::spawn_blocking(move || super::speech::stretch(&pcm, speed))
+                        .await
+                        .unwrap_or_default();
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if !pcm.is_empty() {
+                        let _ = done.send(Done::AudioChunk { epoch, seq, pcm, by });
+                    }
+                    let _ = done.send(Done::AudioEnd { epoch, seq, text, by, ms, error });
+                }
             });
         }
-        while !self.pending.as_ref().is_some_and(|p| self.play.out_seq >= p.mark)
-            && let Some((text, pcm, by)) = self.play.rendered.remove(&self.play.out_seq)
-        {
+        loop {
+            if self.pending.as_ref().is_some_and(|p| self.play.out_seq >= p.mark) {
+                break;
+            }
             let seq = self.play.out_seq;
-            self.play.out_seq += 1;
-            if !pcm.is_empty() {
+            let (start, drain, done) = {
+                let Some(entry) = self.play.rendered.get_mut(&seq) else { break };
+                if !entry.started {
+                    if entry.pcm.is_empty() && !entry.done {
+                        break;
+                    }
+                    entry.started = true;
+                }
+                let start = if !entry.text.is_empty() && !entry.pcm.is_empty() {
+                    let text = std::mem::take(&mut entry.text);
+                    Some((text, std::mem::take(&mut entry.pcm), entry.by))
+                } else {
+                    None
+                };
+                (start, std::mem::take(&mut entry.pcm), entry.done)
+            };
+            if let Some((text, pcm, by)) = start {
                 self.first_sound(by);
                 self.saying(&text);
                 self.play.heard.push_str(&text);
                 self.play.heard.push(' ');
                 self.play.out.extend(pcm);
             }
+            self.play.out.extend(drain);
+            if !done {
+                break;
+            }
+            self.play.rendered.remove(&seq);
             if let Some(all) = self.play.ends.remove(&seq) {
                 self.said(all);
             }
@@ -1160,6 +1298,7 @@ impl Direct {
             {
                 p.done = Some(at);
             }
+            self.play.out_seq += 1;
         }
         self.send_audio();
     }
@@ -1396,6 +1535,16 @@ mod tests {
         ] {
             assert!(!finished(w), "{w}");
         }
+    }
+
+    #[test]
+    fn live_partials_finish_without_punctuation_only_when_clause_is_complete() {
+        assert!(live_clause_complete("what is the weather"));
+        assert!(live_clause_complete("turn off the lights"));
+        assert!(!live_clause_complete("I want to"));
+        assert!(!live_clause_complete("how do you handle stuff like pauses,"));
+        assert!(!live_clause_complete("Wait, and."));
+        assert!(!live_clause_complete("okay"));
     }
 
     #[test]

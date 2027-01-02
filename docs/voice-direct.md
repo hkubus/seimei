@@ -32,8 +32,8 @@ Without `google_key_file`, or if Google fails, the call falls back to chopping c
 
 - **VAD on the server.** The client streams the microphone nonstop over the voice socket, so one VAD serves every client in `voice/vad.rs`.
 - **The end of the turn** waits for the words. At 300 ms of silence the cutter marks a pause and checks the words heard so far:
-  - **finished words** end the turn after `end_finished_ms`, 1200 ms. They end in `.`, `?` or `!`, and their last word does not lead on;
-  - **words that trail off** wait up to `end_trailing_ms`, 2.5 s. They end on a comma, an ellipsis or no stop. They also trail off on words such as "and", "but", "so", "like", "um", or their Russian peers;
+  - **finished words** end the turn after `end_finished_ms`, 1.1 s. They end in `.`, `?` or `!`, and their last word does not lead on. Live Gemini partials without punctuation count as finished once they have at least two words and do not end on a word that leads on, and end after 700 ms at most;
+  - **words that trail off** wait up to `end_trailing_ms`, 2 s. They end on a comma, an ellipsis or no stop. They also trail off on words such as "and", "but", "so", "like", "um", or their Russian peers;
   - **speech in the pause** goes on in the same turn. A filler such as "um" is speech, so it starts the wait again, and its words trail off.
 - **Far voices** open no turn. The call learns the user's level from the turns it sends. A turn's level is the 80th percentile of its voice frames, and the user's is the quietest of their last 5 turns.
 - **The gate.** Voice must reach the user's level less `near_db`, 15 dB, and never less than `floor_db`, -60 dBFS.
@@ -58,7 +58,7 @@ Starting the dispatcher's turn at the first pause, with later speech folded in, 
 
 ## Text to speech: direct Gemini TTS, HeyGen or OpenRouter
 
-Direct mode checks TTS providers in order: direct Google Gemini TTS, HeyGen, then OpenRouter. All output is resampled to 16 kHz mono PCM16 on the server.
+Direct mode checks TTS providers in order: direct Google Gemini TTS, HeyGen, then OpenRouter. All output is resampled to 16 kHz mono PCM16 on the server. HeyGen's streaming endpoint sends 16 kHz PCM chunks as they arrive, so playback starts before the piece finishes; other providers return one chunk per piece.
 
 ### Direct Google Gemini TTS
 
@@ -162,8 +162,8 @@ These keys under `[voice]` set direct mode.
 | `heygen_model` | `"heygen-voice-1-turbo"` | HeyGen's speech model |
 | `heygen_key_file` | `"~/.config/heygen/api_key"` | the HeyGen API key |
 | `tts_fallback` | `true` | fall back to HeyGen or OpenRouter when primary TTS fails |
-| `end_finished_ms` | `1200` | the silence that ends a turn whose words sound finished |
-| `end_trailing_ms` | `2500` | the silence that ends a turn whose words trail off |
+| `end_finished_ms` | `1100` | the silence that ends a turn whose words sound finished |
+| `end_trailing_ms` | `2000` | the silence that ends a turn whose words trail off |
 | `near_db` | `15` | how far under the user's level speech is someone else's |
 | `floor_db` | `-60` | the least level of the user's voice, in dBFS |
 
@@ -173,7 +173,7 @@ Keys and `zdr` come from `[asr]`, so direct mode needs either `[asr] google_key_
 
 Most risks are about speed and about services outside seimei.
 
-- **Speech recognition sets the stops.** The recognizer may end a fragment with a full stop, ending the turn at 1200 ms. Later speech continues that message, keeping one answer.
+- **Speech recognition sets the stops.** The recognizer may end a fragment with a full stop, ending the turn at 1.1 s. Later speech continues that message, keeping one answer.
 - **The dispatcher may be busy.** A voice message during another turn folds into it, and the answer waits for that turn's next step.
 - **The dispatcher's speed is the floor.** Its 2 to 4 s to the first word set the answer's time.
 - **Echo.** The server holds the microphone while seimei speaks, so it relies on the client's barge to hear the user over it.
