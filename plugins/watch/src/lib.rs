@@ -241,6 +241,7 @@ impl Watch {
 
     /// Connects adb to the watch when it is not yet: through the relay, that wakes the watch.
     async fn ready(&self) -> Result<(), String> {
+        self.clear_forward().await;
         let state = || async { self.adb(&["get-state"], 20).await.map(|o| lossy(&o)) };
         if state().await.is_ok_and(|s| s == "device") {
             return Ok(());
@@ -278,7 +279,7 @@ impl Watch {
                 Ok(v) => return Ok(v),
                 Err((false, e)) => return Err(e),
                 Err((true, _)) => {
-                    *self.forward.lock().unwrap() = None;
+                    self.ready().await?;
                 }
             }
         }
@@ -291,13 +292,23 @@ impl Watch {
                 Ok(v)
             }
             Err((true, _)) => {
-                *self.forward.lock().unwrap() = None;
+                *self.screen.lock().unwrap() = None;
+                let _ = self.adb(&["forward", "--remove", &format!("tcp:{port}")], 20).await;
                 Err(NO_SERVICE.into())
             }
             Err((false, e)) => {
                 *self.forward.lock().unwrap() = Some(port);
                 Err(e)
             }
+        }
+    }
+
+    /// Drops any cached forward and screen size, removing the adb forward before reconnecting.
+    async fn clear_forward(&self) {
+        *self.screen.lock().unwrap() = None;
+        let port = self.forward.lock().unwrap().take();
+        if let Some(port) = port {
+            let _ = self.adb(&["forward", "--remove", &format!("tcp:{port}")], 20).await;
         }
     }
 
@@ -474,11 +485,27 @@ impl Watch {
     }
 }
 
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let port = self.forward.lock().unwrap().take();
+        if let Some(port) = port {
+            let args =
+                ["-s".to_string(), self.serial.clone(), "forward".into(), "--remove".into(), format!("tcp:{port}")];
+            let _ = std::process::Command::new("adb")
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+}
+
 fn needs_ready(e: &str) -> bool {
     let low = e.to_lowercase();
     low.contains("device offline")
         || low.contains("no devices")
-        || low.contains("device not found")
+        || (low.contains("device") && low.contains("not found"))
         || low.contains("unauthorized")
         || low.contains("device still authorizing")
 }
@@ -492,8 +519,8 @@ async fn ask(port: u16, req: &Value) -> Result<Value, (bool, String)> {
     let mut line = String::new();
     let mut rd = tokio::io::BufReader::new(rd);
     match tokio::time::timeout(Duration::from_secs(SLOW), rd.read_line(&mut line)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => return Err((true, NO_SERVICE.into())),
         Ok(Ok(_)) => {}
-        Ok(Err(_)) => return Err((false, NO_SERVICE.into())),
         Err(_) => return Err((false, format!("The watch's accessibility service did not answer in {SLOW} s."))),
     }
     if line.trim().is_empty() {
@@ -542,6 +569,7 @@ mod tests {
         assert!(needs_ready("error: device offline"));
         assert!(needs_ready("error: device unauthorized"));
         assert!(needs_ready("adb: no devices/emulators found"));
+        assert!(needs_ready("adb: device '127.0.0.1:5590' not found"));
         assert!(!needs_ready(NO_SERVICE));
         assert!(!needs_ready("That is a password field: the user fills it."));
     }

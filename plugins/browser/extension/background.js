@@ -174,30 +174,42 @@ async function fitShot(data) {
     return { data, kind: data.startsWith('data:image/png') ? 'png' : 'jpeg', scale: 1 };
   }
   const img = await createImageBitmap(await (await fetch(data)).blob());
-  const steps = [
-    ['image/jpeg', 0.9, 1], ['image/jpeg', 0.75, 1], ['image/jpeg', 0.75, 0.7],
-    ['image/jpeg', 0.7, 0.5], ['image/jpeg', 0.6, 0.35],
-  ];
-  let last = { data, kind: 'png', scale: 1 };
-  for (const [mime, quality, scale] of steps) {
-    const w = Math.max(1, Math.round(img.width * scale));
-    const h = Math.max(1, Math.round(img.height * scale));
-    let out;
-    if (typeof OffscreenCanvas !== 'undefined') {
-      const canvas = new OffscreenCanvas(w, h);
-      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-      out = await blobToDataUrl(await canvas.convertToBlob({ type: mime, quality }));
-    } else {
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-      out = canvas.toDataURL(mime, quality);
+  try {
+    const steps = [
+      ['image/jpeg', 0.9, 1], ['image/jpeg', 0.75, 1], ['image/jpeg', 0.75, 0.7],
+      ['image/jpeg', 0.7, 0.5], ['image/jpeg', 0.6, 0.35],
+    ];
+    let last = { data, kind: 'png', scale: 1 };
+    for (const [mime, quality, scale] of steps) {
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      let out;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        try {
+          const canvas = new OffscreenCanvas(w, h);
+          const ctx = canvas.getContext('2d');
+          if (mime === 'image/jpeg') { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h); }
+          ctx.drawImage(img, 0, 0, w, h);
+          out = await blobToDataUrl(await canvas.convertToBlob({ type: mime, quality }));
+        } catch (e) {
+          throw new Error(`canvas resize failed: ${(e && e.message) || e}`);
+        }
+      } else {
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (mime === 'image/jpeg') { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h); }
+        ctx.drawImage(img, 0, 0, w, h);
+        out = canvas.toDataURL(mime, quality);
+      }
+      last = { data: out, kind: mime === 'image/png' ? 'png' : 'jpeg', scale };
+      if (out.length <= SHOT_MAX) break;
     }
-    last = { data: out, kind: mime === 'image/png' ? 'png' : 'jpeg', scale };
-    if (out.length <= SHOT_MAX) break;
+    return last;
+  } finally {
+    img.close?.();
   }
-  return last;
 }
 
 // The frames of each tab's last read with elements: f1 is frames.get(tab)[0].
@@ -410,7 +422,25 @@ const OPS = {
     else rect = { x: b.x, y: b.y, width: b.viewW, height: b.viewH };
     if (rect.width < 1 || rect.height < 1) throw new Error('the element has no size on the page');
     const data = await capture(t.id, { format: 'png', quality: 100, rect, scale: 1 });
-    const fit = await fitShot(data);
+    let fit;
+    try {
+      fit = await fitShot(data);
+    } catch (e) {
+      // Local re-encoding failed (for example a canvas over the size limit): fall back to capture scales.
+      const ladder = [
+        ['png', 100, 1], ['jpeg', 90, 1], ['jpeg', 75, 1],
+        ['jpeg', 75, 0.7], ['jpeg', 70, 0.5], ['jpeg', 60, 0.35],
+      ];
+      let fallback = '';
+      let used = ladder[0];
+      for (const step of ladder) {
+        const [format, quality, scale] = step;
+        fallback = await capture(t.id, { format, quality, rect, scale });
+        used = step;
+        if (fallback.length <= SHOT_MAX) break;
+      }
+      fit = { data: fallback, kind: used[0], scale: used[2] };
+    }
     return {
       data: fit.data, kind: fit.kind, scale: fit.scale, width: Math.round(rect.width), height: Math.round(rect.height),
       url: t.url, title: t.title || '',

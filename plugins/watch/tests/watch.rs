@@ -213,3 +213,51 @@ async fn reuses_forward_port_and_caches_screen_size() {
     assert_eq!(sizes, 1, "{log}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// EOF on the cached forward tears it down, reconnects, clears the cached screen size, and retries.
+#[tokio::test]
+async fn eof_on_a_cached_forward_reconnects_and_clears_screen_size() {
+    let mut env = env::Env::lock();
+    let dir = fake_adb(&mut env, "eof");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(dir.join("port"), listener.local_addr().unwrap().port().to_string()).unwrap();
+    let tree = json!({"result": {"screen": true, "locked": false, "windows": []}});
+    let replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![tree.clone(), Value::Null, tree]));
+    let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let (r, a) = (replies.clone(), asked.clone());
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            a.lock().unwrap().push(serde_json::from_str::<Value>(&line).unwrap());
+            let reply = r.lock().unwrap().remove(0);
+            if !reply.is_null() {
+                (&conn).write_all(format!("{reply}\n").as_bytes()).unwrap();
+            }
+        }
+    });
+    std::fs::write(dir.join("shell.json"), json!({"wm size": "Physical size: 450x450\n"}).to_string()).unwrap();
+    let w = Watch::new(&toml::Table::new());
+    assert_eq!(
+        text(&w.run("swipe", &json!({"direction": "up"}), &dir).await),
+        ("Swiped from 225,337 to 225,112.".into(), false)
+    );
+
+    std::fs::write(dir.join("shell.json"), json!({"wm size": "Physical size: 300x300\n"}).to_string()).unwrap();
+    for _ in 0..2 {
+        let (t, err) = text(&w.run("ui_tree", &json!({}), &dir).await);
+        assert!(!err && t.contains("nothing on the screen"), "{t}");
+    }
+    assert_eq!(asked.lock().unwrap().len(), 3, "the torn-down forward retried the request once");
+
+    assert_eq!(
+        text(&w.run("swipe", &json!({"direction": "up"}), &dir).await),
+        ("Swiped from 150,225 to 150,75.".into(), false)
+    );
+    let log = std::fs::read_to_string(dir.join("log")).unwrap();
+    assert_eq!(log.lines().filter(|l| l.contains("\"forward\"") && l.contains("\"tcp:0\"")).count(), 2, "{log}");
+    assert!(log.contains("--remove"), "{log}");
+    assert_eq!(log.lines().filter(|l| l.contains("shell") && l.contains("wm size")).count(), 2, "{log}");
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}

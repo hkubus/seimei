@@ -20,8 +20,10 @@ pub mod x11;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -533,15 +535,8 @@ impl Desktop {
             return Ok((png, "image/png".into(), geo));
         }
         let img = image::load_from_memory(&png).map_err(|e| format!("region image: {e}"))?;
-        let ladder = [("jpeg", 90, full), ("jpeg", 75, full), ("jpeg", 75, full * 0.7), ("jpeg", 70, full * 0.5)];
-        let mut last = Vec::new();
-        for (kind, q, s) in ladder {
-            last = backend::encode(img.clone(), s, kind, q)?;
-            if last.len() <= REGION_MAX {
-                return Ok((last, format!("image/{kind}"), geo));
-            }
-        }
-        Ok((last, "image/jpeg".into(), geo))
+        let (out, kind) = fit_region(img)?;
+        Ok((out, format!("image/{kind}"), geo))
     }
 
     // ---------- launching ----------
@@ -998,11 +993,25 @@ impl Desktop {
     }
 }
 
+/// Re-encodes a region already captured at full resolution; the ladder scales relative to that capture.
+fn fit_region(img: image::DynamicImage) -> Result<(Vec<u8>, &'static str), String> {
+    let ladder = [("jpeg", 90, 1.0), ("jpeg", 75, 1.0), ("jpeg", 75, 0.7), ("jpeg", 70, 0.5)];
+    let mut last = Vec::new();
+    for (kind, q, s) in ladder {
+        last = backend::encode(img.clone(), s, kind, q)?;
+        if last.len() <= REGION_MAX {
+            return Ok((last, kind));
+        }
+    }
+    Ok((last, "jpeg"))
+}
+
 struct A11yWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    stderr: Option<ChildStderr>,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     env: backend::Env,
 }
 
@@ -1015,21 +1024,49 @@ impl A11yWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Keep C-level GLib/AT-SPI warnings from filling the pipe, and stop the helper with seimei.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = cmd.spawn().map_err(|e| format!("python3: {e}"))?;
         let stdin = child.stdin.take().ok_or("a11y helper stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("a11y helper stdout")?);
-        let stderr = child.stderr.take();
-        Ok(A11yWorker { child, stdin, stdout, stderr, env: env.clone() })
+        let mut stderr = child.stderr.take().ok_or("a11y helper stderr")?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let tail = stderr_tail.clone();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let piece = String::from_utf8_lossy(&buf[..n]);
+                if let Ok(mut tail) = tail.lock() {
+                    tail.push_str(&piece);
+                    if tail.len() > 4096 {
+                        let mut cut = tail.len() - 4096;
+                        while !tail.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        tail.drain(..cut);
+                    }
+                }
+            }
+        });
+        Ok(A11yWorker { child, stdin, stdout, stderr_tail, stderr_thread: Some(stderr_thread), env: env.clone() })
     }
 
     fn describe_exit(&mut self, msg: &str) -> String {
         let mut err = msg.to_string();
-        if let Some(mut st) = self.stderr.take() {
-            let mut s = String::new();
-            let _ = st.read_to_string(&mut s);
-            if !s.trim().is_empty() {
-                err = format!("{msg}: {}", s.trim());
-            }
+        let stderr = self.stderr_tail.lock().map(|s| s.trim().to_string()).unwrap_or_default();
+        if !stderr.is_empty() {
+            err = format!("{msg}: {stderr}");
         }
         let chars: Vec<char> = err.trim().chars().collect();
         let tail: String = chars[chars.len().saturating_sub(500)..].iter().collect();
@@ -1041,32 +1078,44 @@ impl A11yWorker {
         let line = serde_json::to_string(&json!({"args": args})).map_err(|e| e.to_string())?;
         writeln!(self.stdin, "{line}").and_then(|_| self.stdin.flush()).map_err(|e| format!("a11y helper: {e}"))?;
         let fd = self.stdout.get_ref().as_raw_fd();
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let mut ready = false;
-        for _ in 0..300 {
-            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
-            if rc > 0 {
-                ready = true;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut out = Vec::new();
+        loop {
+            if let Some(pos) = self.stdout.buffer().iter().position(|&b| b == b'\n') {
+                out.extend_from_slice(&self.stdout.buffer()[..=pos]);
+                self.stdout.consume(pos + 1);
                 break;
             }
+            let buffered = self.stdout.buffer().len();
+            if buffered > 0 {
+                out.extend_from_slice(self.stdout.buffer());
+                self.stdout.consume(buffered);
+            }
+            let remaining =
+                deadline.checked_duration_since(Instant::now()).ok_or_else(|| "a11y helper timed out".to_string())?;
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
             if rc == 0 {
-                continue;
+                return Err("a11y helper timed out".into());
             }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("a11y helper poll: {err}"));
             }
-            return Err(format!("a11y helper poll: {err}"));
+            let eof = match self.stdout.fill_buf() {
+                Ok(buf) => buf.is_empty(),
+                Err(e) => return Err(format!("a11y helper: {e}")),
+            };
+            if eof {
+                let msg = self.describe_exit("a11y helper exited");
+                return Err(msg);
+            }
         }
-        if !ready {
-            return Err("a11y helper timed out".into());
-        }
-        let mut out = String::new();
-        let n = self.stdout.read_line(&mut out).map_err(|e| format!("a11y helper: {e}"))?;
-        if n == 0 {
-            let msg = self.describe_exit("a11y helper exited");
-            return Err(msg);
-        }
+        let out = String::from_utf8_lossy(&out);
         serde_json::from_str(&out).map_err(|e| format!("a11y helper answer: {e}"))
     }
 }
@@ -1075,6 +1124,9 @@ impl Drop for A11yWorker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(thread) = self.stderr_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1150,4 +1202,19 @@ async fn notifications(args: &Value) -> Value {
     }
     out.truncate(limit * 2);
     if out.is_empty() { text("No notifications.", false) } else { text(&out.join("\n"), false) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidpi_region_fallback_does_not_scale_twice() {
+        // A 2x capture of a 200x100 logical area is already 400x200 pixels.
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(400, 200, image::Rgb([10, 20, 30])));
+        let (out, kind) = fit_region(img).unwrap();
+        assert_eq!(kind, "jpeg");
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 200));
+    }
 }

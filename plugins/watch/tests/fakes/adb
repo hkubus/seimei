@@ -30,33 +30,43 @@ if args[0] == "connect":
             f.write(after)
     print("connected to " + args[1])
     sys.exit(0)
+serial = "127.0.0.1:5590"
 if args[0] == "-s":
+    serial = args[1]
     args = args[2:]
 cmd = args[0]
+
+
+def device_error(state):
+    if state == "missing":
+        return f"adb: device '{serial}' not found"
+    return "error: device " + state
+
+
 if cmd == "get-state":
     state = read("state", "device")
     if state != "device":
-        print("error: device " + state, file=sys.stderr)
+        print(device_error(state), file=sys.stderr)
         sys.exit(1)
     print(state)
 elif cmd == "exec-out":
     state = read("state", "device")
     if state != "device":
-        print("error: device " + state, file=sys.stderr)
+        print(device_error(state), file=sys.stderr)
         sys.exit(1)
     with open(os.path.join(d, "screen.png"), "rb") as f:
         sys.stdout.buffer.write(f.read())
 elif cmd == "forward":
     state = read("state", "device")
     if state != "device":
-        print("error: device " + state, file=sys.stderr)
+        print(device_error(state), file=sys.stderr)
         sys.exit(1)
     if args[1] == "tcp:0":
         print(read("port"))
 elif cmd == "shell":
     state = read("state", "device")
     if state != "device":
-        print("error: device " + state, file=sys.stderr)
+        print(device_error(state), file=sys.stderr)
         sys.exit(1)
     replies = json.loads(read("shell.json", "{}"))
     line = args[1]
