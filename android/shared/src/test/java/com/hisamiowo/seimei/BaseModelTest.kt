@@ -1,8 +1,12 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.ui.graphics.Color
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -57,5 +61,73 @@ class BaseModelTest {
 
     @Test fun sessionShapeMatchesWeb() {
         assertEquals(5, Store.SESSION_SHAPE)
+    }
+
+    @Test fun pageFastPathBoundsRawAndRedrawsAtCap() {
+        val pg = Page("worker", "w2")
+        for (id in 1L..700L) {
+            assertTrue(pg.take(listOf(ev(id)), reset = false))
+        }
+        assertEquals(Store.PAGE_KEEP, pg.raw.size)
+        assertEquals(700L, pg.last)
+        assertEquals(301L, pg.raw.first().getLong("id"))
+        assertEquals(700L, pg.raw.last().getLong("id"))
+        assertEquals("e700", pg.items.filterIsInstance<Item.Msg>().last().key)
+    }
+
+    @Test fun dictationWavHeaderMatchesFullWav() {
+        val pcm = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val full = Dictation.wav(pcm)
+        val hdr = Dictation.wavHeader(pcm.size)
+        assertEquals(44, hdr.size)
+        assertArrayEquals(hdr, full.copyOfRange(0, 44))
+    }
+
+    @Test fun mdStreamIncrementalNormMatchesFullParseAcrossSplitCrLf() {
+        val colors = MdColors(Color(0xFF112233), Color(0xFF445566))
+        val md = Markdown(colors)
+        val stream = MdStream(md)
+        val chunks = listOf("First para\r", "\n\r\nSecond ", "para\r\n\r\n- item 1\r", "\n- item 2")
+        val acc = StringBuilder()
+        for (ch in chunks) {
+            acc.append(ch)
+            assertEquals(md.parse(acc.toString(), live = true), stream.parse(acc.toString(), live = true))
+        }
+        assertEquals(md.parse(acc.toString(), live = false), stream.parse(acc.toString(), live = false))
+    }
+
+    @Test fun markdownCacheStoresAndClears() {
+        val colors = MdColors(Color(0xFF112233), Color(0xFF445566))
+        clearMarkdownCache()
+        val first = cachedMarkdownBlocks("Hello **world**", colors)
+        val second = cachedMarkdownBlocks("Hello **world**", colors)
+        assertSame(first, second)
+        clearMarkdownCache()
+        val after = cachedMarkdownBlocks("Hello **world**", colors)
+        assertEquals(first, after)
+    }
+
+    @Test fun matrixRankUsesPrecomputedColumnBounds() {
+        val m = Chart.Matrix(
+            title = "Score",
+            rows = listOf("A", "B", "C"),
+            columns = listOf(
+                Chart.Matrix.Criterion("speed", "ms", lowIsBetter = true),
+                Chart.Matrix.Criterion("quality", null, lowIsBetter = false),
+                Chart.Matrix.Criterion("flat", null, lowIsBetter = false),
+            ),
+            values = listOf(
+                listOf(10.0, 5.0, 3.0),
+                listOf(20.0, null, 3.0),
+                listOf(30.0, 15.0, 3.0),
+            ),
+        )
+        assertEquals(1.0, m.rank(0, 0)!!, 1e-9)
+        assertEquals(0.5, m.rank(1, 0)!!, 1e-9)
+        assertEquals(0.0, m.rank(2, 0)!!, 1e-9)
+        assertEquals(0.0, m.rank(0, 1)!!, 1e-9)
+        assertNull(m.rank(1, 1))
+        assertEquals(1.0, m.rank(2, 1)!!, 1e-9)
+        assertNull(m.rank(0, 2))
     }
 }

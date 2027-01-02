@@ -49,7 +49,79 @@ sealed interface Block {
     data class Table(val head: List<AnnotatedString>, val rows: List<List<AnnotatedString>>) : Block
 }
 
+@Immutable
 data class MdColors(val link: Color, val codeBg: Color)
+
+private data class MarkdownCacheKey(val src: String, val colors: MdColors)
+
+private fun estimateBlockBytes(b: Block): Int = when (b) {
+    is Block.Para -> b.text.length * 4 + b.text.spanStyles.size * 48 + 64
+    is Block.Heading -> b.text.length * 4 + b.text.spanStyles.size * 48 + 64
+    is Block.Code -> b.text.length * 2 + 64
+    is Block.Note -> b.text.length * 2 + 48
+    is Block.Maths -> b.text.length * 4 + 64
+    is Block.Math -> b.tex.length * 4 + 256
+    is Block.LocalImage -> (b.path.length + b.alt.length) * 2 + 64
+    is Block.Quote -> 64 + b.blocks.sumOf(::estimateBlockBytes)
+    is Block.Bullets -> 64 + b.items.sumOf { it.sumOf(::estimateBlockBytes) + 32 }
+    is Block.Table -> 96 + b.head.sumOf { it.length * 4 + 32 } + b.rows.sumOf { r -> 32 + r.sumOf { it.length * 4 + 32 } }
+    is Block.Chart -> 2048
+    Block.Pending, Block.Rule -> 32
+}
+
+private object MarkdownCache {
+    private const val MAX_BYTES = 4 * 1024 * 1024
+    private const val MAX_ENTRY_BYTES = 512 * 1024
+
+    private class Entry(val blocks: List<Block>, val bytes: Int)
+
+    private val map = LinkedHashMap<MarkdownCacheKey, Entry>(32, 0.75f, true)
+    private var totalBytes = 0
+
+    @Synchronized
+    fun get(key: MarkdownCacheKey): List<Block>? = map[key]?.blocks
+
+    @Synchronized
+    fun put(key: MarkdownCacheKey, blocks: List<Block>, bytes: Int) {
+        if (bytes > MAX_ENTRY_BYTES) return
+        map.put(key, Entry(blocks, bytes))?.let { totalBytes -= it.bytes }
+        totalBytes += bytes
+        trimLocked(MAX_BYTES)
+    }
+
+    @Synchronized
+    fun trimToHalf() = trimLocked(MAX_BYTES / 2)
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        totalBytes = 0
+    }
+
+    private fun trimLocked(limit: Int) {
+        val it = map.entries.iterator()
+        while (totalBytes > limit && it.hasNext()) {
+            totalBytes -= it.next().value.bytes
+            it.remove()
+        }
+    }
+}
+
+/** Parses static Markdown through the shared byte-bounded LRU cache (4 MiB max). */
+fun cachedMarkdownBlocks(src: String, colors: MdColors): List<Block> {
+    val key = MarkdownCacheKey(src, colors)
+    MarkdownCache.get(key)?.let { return it }
+    val parsed = Markdown(colors).parse(src, live = false)
+    val bytes = (src.length * 2 + 64 + parsed.sumOf(::estimateBlockBytes)).coerceAtLeast(1)
+    MarkdownCache.put(key, parsed, bytes)
+    return parsed
+}
+
+/** Clears cached Markdown blocks (call on memory pressure, lock, or logout). */
+fun clearMarkdownCache() = MarkdownCache.clear()
+
+/** Shrinks cached Markdown blocks to half budget under moderate memory pressure. */
+fun trimMarkdownCache() = MarkdownCache.trimToHalf()
 
 // A link destination keeps one level of balanced parens, as in "https://en.wikipedia.org/wiki/Foo_(bar)".
 private const val URL_MD = "(?:[^\\s()]|\\([^\\s()]*\\))+"
@@ -321,22 +393,39 @@ class Markdown(private val c: MdColors) {
     companion object {
         val CODE_EM = androidx.compose.ui.unit.TextUnit(0.9f, androidx.compose.ui.unit.TextUnitType.Em)
 
-        internal fun norm(src: String) = src.replace("\r\n", "\n").replace('\r', '\n')
+        internal fun norm(src: String): String =
+            if ('\r' !in src) src else src.replace("\r\n", "\n").replace('\r', '\n')
     }
 }
 
 /**
  * Parses a text that grows at its end, like a reply as it streams in, with the same result as [Markdown.parse].
- * Each call reparses only from the first block that the new text can still change.
+ * Each call normalizes only the newly appended tail and reparses only from the first block that the new text can still change.
  */
 class MdStream(private val md: Markdown) {
     private var src = ""
+    private val normBuf = StringBuilder()
     private var blocks = emptyList<Block>()
     // The char offset of each block's first line, and of the second-to-last newline, in the normalized text.
     private var starts = IntArray(0)
     private var firm = -1
 
     private var live = false
+
+    private fun appendNormalized(tail: String, prevEndedWithCr: Boolean) {
+        var i = if (prevEndedWithCr && tail.startsWith('\n')) 1 else 0
+        val n = tail.length
+        while (i < n) {
+            val ch = tail[i]
+            if (ch == '\r') {
+                normBuf.append('\n')
+                if (i + 1 < n && tail[i + 1] == '\n') i++
+            } else {
+                normBuf.append(ch)
+            }
+            i++
+        }
+    }
 
     /** [live] is a reply still streaming. */
     fun parse(src: String, live: Boolean = false): List<Block> {
@@ -345,15 +434,23 @@ class MdStream(private val md: Markdown) {
         // Display maths breaks that: whether a $$ or \[ line starts a block hangs on a closing any number of lines on,
         // and on [live]. So a text that holds one, or a [live] that changed, is parsed whole.
         var keep = 0
-        val text = Markdown.norm(src)
-        if (live == this.live && src.startsWith(this.src)) {
+        val isAppend = live == this.live && src.length >= this.src.length && src.startsWith(this.src)
+        if (isAppend) {
+            if (src.length > this.src.length) {
+                val tail = src.substring(this.src.length)
+                val prevCr = this.src.isNotEmpty() && this.src[this.src.length - 1] == '\r'
+                if ('\r' !in tail && !prevCr) normBuf.append(tail) else appendNormalized(tail, prevCr)
+            }
             while (keep + 1 < starts.size && starts[keep + 1] <= firm) keep++
             // Display maths spanning blocks in the mutable tail still requires reparsing from the start.
             val checkFrom = if (keep > 0) starts[keep] else 0
-            if (text.indexOf("\$\$", checkFrom) >= 0 || text.indexOf("\\[", checkFrom) >= 0) keep = 0
+            if (normBuf.indexOf("\$\$", checkFrom) >= 0 || normBuf.indexOf("\\[", checkFrom) >= 0) keep = 0
+        } else {
+            normBuf.setLength(0)
+            if ('\r' !in src) normBuf.append(src) else appendNormalized(src, prevEndedWithCr = false)
         }
         val from = if (keep > 0) starts[keep] else 0
-        val ls = text.substring(from).split('\n')
+        val ls = normBuf.substring(from).split('\n')
         val at = ArrayList<Int>()
         val tail = md.blocks(ls, at, live)
         val offs = IntArray(ls.size)
@@ -365,8 +462,8 @@ class MdStream(private val md: Markdown) {
         val old = starts
         starts = IntArray(keep + at.size) { if (it < keep) old[it] else offs[at[it - keep]] }
         blocks = blocks.subList(0, keep) + tail
-        val last = text.lastIndexOf('\n')
-        firm = if (last > 0) text.lastIndexOf('\n', last - 1) else -1
+        val last = normBuf.lastIndexOf("\n")
+        firm = if (last > 0) normBuf.lastIndexOf("\n", last - 1) else -1
         this.src = src
         this.live = live
         return blocks

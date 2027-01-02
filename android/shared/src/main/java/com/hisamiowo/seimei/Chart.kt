@@ -89,13 +89,22 @@ sealed interface Chart {
         @Immutable
         data class Criterion(val name: String, val unit: String?, val lowIsBetter: Boolean)
 
+        // Precompute column min/max once in O(R*C) so rank() is O(1) with zero per-cell allocations.
+        private val colBounds: Array<Pair<Double, Double>?> = Array(columns.size) { ci ->
+            var lo = Double.POSITIVE_INFINITY
+            var hi = Double.NEGATIVE_INFINITY
+            for (row in values) {
+                val v = row[ci] ?: continue
+                if (v < lo) lo = v
+                if (v > hi) hi = v
+            }
+            if (hi > lo) lo to hi else null
+        }
+
         /** A cell's place from its column's worst (0) to its best (1); null where the column has nothing to tell apart. */
         fun rank(ri: Int, ci: Int): Double? {
             val v = values[ri][ci] ?: return null
-            val vs = values.mapNotNull { it[ci] }
-            val lo = vs.min()
-            val hi = vs.max()
-            if (hi <= lo) return null
+            val (lo, hi) = colBounds[ci] ?: return null
             val t = (v - lo) / (hi - lo)
             if (!t.isFinite()) return null
             return if (columns[ci].lowIsBetter) 1 - t else t
