@@ -532,6 +532,16 @@ fn main() {
                 })
                 .await;
                 let _ = tokio::time::timeout(acp_budget, app.pool.acp.close_all()).await;
+                let flush_app = app.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    flush_app.pool.flush_save();
+                    flush_app.swarms.flush();
+                    flush_app.board.lock().unwrap().flush_save();
+                    flush_app.usage.flush_save();
+                    flush_app.threads.flush_save();
+                    flush_app.watches.flush_save();
+                })
+                .await;
                 tokio::spawn(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     std::process::exit(0);
@@ -607,7 +617,7 @@ fn main() {
             }
         });
         tokio::spawn(app.uploads.clone().run());
-        // Release startup churn right away, again once boot tasks settle, and every minute while idle.
+        // Release startup churn right away, again once boot tasks settle, and run TTL-guarded cache eviction every minute.
         seimei_core::util::trim_heap();
         let trim_app = app.clone();
         tokio::spawn(async move {
@@ -617,21 +627,28 @@ fn main() {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if !trim_app.dispatcher.busy() && !trim_app.threads.any_busy() && trim_app.pool.running() == 0 {
-                    trim_app.cost.evict_idle();
-                    trim_app.usage.evict_idle();
-                    trim_app.worker_events.evict_idle();
-                    trim_app.files.evict_idle();
+                let app = trim_app.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let idle = !app.dispatcher.busy() && !app.threads.any_busy() && app.pool.running() == 0;
+                    let mut evicted = app.cost.evict_idle();
+                    evicted |= app.usage.evict_idle();
+                    app.worker_events.evict_idle();
+                    evicted |= app.files.evict_idle();
                     seimei_core::agy::evict_idle();
                     seimei_core::vibe::evict_idle();
                     seimei_core::transcripts::evict_idle();
-                    seimei_core::sessions::evict_idle();
-                    seimei_core::workers::harness::evict_idle();
-                    if let Some(asr) = &trim_app.asr {
+                    evicted |= seimei_core::sessions::evict_idle();
+                    if let Some(asr) = &app.asr {
                         asr.evict_idle();
                     }
-                    seimei_core::util::trim_heap();
-                }
+                    if idle {
+                        seimei_core::workers::harness::evict_idle();
+                    }
+                    if evicted || idle {
+                        seimei_core::util::trim_heap();
+                    }
+                })
+                .await;
             }
         });
         let (d, th, pool, ev, update_brand) =
