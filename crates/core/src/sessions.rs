@@ -1,5 +1,6 @@
 //! Every agent session on the server, read from the harness's session registry and transcripts; the user's ones for the page, and what they run into for the dispatcher.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -271,7 +272,7 @@ pub fn source_for(row: &Live) -> Option<&'static dyn SessionSource> {
 /// Whether a process of an external app holds the session `sid` open right now.
 pub fn open_outside(sid: &str) -> bool {
     let own = Own::new();
-    sources().iter().any(|src| src.inbox_rows(&own).iter().any(|s| s.is(sid)))
+    with_proc_snapshot(|| sources().iter().any(|src| src.inbox_rows(&own).iter().any(|s| s.is(sid))))
 }
 
 /// Whether `pid` sits in synthetic key band `band` (`band << 32 .. (band + 1) << 32`).
@@ -285,15 +286,70 @@ pub fn synthetic_key(band: i64, sid: &str) -> i64 {
     (band << 32) + i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]))
 }
 
+type ProcEntry = (i64, Vec<String>);
+
+// Thread-local `/proc` `(pid, cmdline)` table shared across external providers within one scan pass.
+thread_local! {
+    static PROC_SNAPSHOT: RefCell<Option<Vec<ProcEntry>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+static PROC_SWEEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn collect_proc_cmdlines() -> Vec<ProcEntry> {
+    #[cfg(test)]
+    PROC_SWEEPS.fetch_add(1, Ordering::Relaxed);
+    procfs::pids()
+        .into_iter()
+        .filter_map(|pid| {
+            let args = procfs::cmdline(pid);
+            (!args.is_empty()).then_some((pid, args))
+        })
+        .collect()
+}
+
+/// Runs `f` with a single shared `/proc/*/cmdline` snapshot so multiple providers do not re-sweep `/proc`.
+pub(crate) fn with_proc_snapshot<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 {
+                PROC_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+    }
+    let installed = PROC_SNAPSHOT.with(|slot| {
+        let mut cur = slot.borrow_mut();
+        if cur.is_some() {
+            return false;
+        }
+        *cur = Some(collect_proc_cmdlines());
+        true
+    });
+    let _guard = Guard(installed);
+    f()
+}
+
 /// Scan `/proc` for processes matching `cmd` and pass each matching pid's open fd links to `inspect`.
 pub(crate) fn scan_proc_fds<T>(
     cmd: impl Fn(&[String]) -> bool,
     mut inspect: impl FnMut(i64, Vec<PathBuf>, &mut Vec<T>),
 ) -> Vec<T> {
     let mut out = vec![];
-    for pid in procfs::pids() {
-        let args = procfs::cmdline(pid);
-        if args.is_empty() || !cmd(&args) {
+    let matching_pids: Option<Vec<i64>> = PROC_SNAPSHOT.with(|slot| {
+        let cur = slot.borrow();
+        cur.as_ref().map(|rows| rows.iter().filter(|(_, args)| cmd(args)).map(|(pid, _)| *pid).collect())
+    });
+    if let Some(pids) = matching_pids {
+        for pid in pids {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+            let links: Vec<PathBuf> = fds.flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).collect();
+            inspect(pid, links, &mut out);
+        }
+        return out;
+    }
+    for (pid, args) in collect_proc_cmdlines() {
+        if !cmd(&args) {
             continue;
         }
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
@@ -369,22 +425,49 @@ pub fn inbox_path(kind: &str, sid: &str) -> PathBuf {
     crate::plugins::link::runtime_path(kind, false).with_extension("").join(format!("{sid}.sock"))
 }
 
+/// External session rows captured by the most recent `Watcher` scan, reused by `inboxes()` to skip duplicate `/proc` sweeps.
+struct WatcherExternal {
+    at: Instant,
+    rows: Vec<Live>,
+}
+
+const WATCHER_EXTERNAL_TTL: Duration = Duration::from_secs(15);
+const WATCHER_EXTERNAL_IDLE: Duration = Duration::from_secs(120);
+static WATCHER_EXTERNAL: LazyLock<Mutex<Option<WatcherExternal>>> = LazyLock::new(Default::default);
+static WATCHER_EXTERNAL_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+fn update_watcher_external(rows: Vec<Live>) {
+    *WATCHER_EXTERNAL.lock().unwrap() = Some(WatcherExternal { at: Instant::now(), rows });
+    WATCHER_EXTERNAL_WAKE.notify_waiters();
+}
+
+fn fresh_watcher_external() -> Option<Vec<Live>> {
+    let g = WATCHER_EXTERNAL.lock().unwrap();
+    g.as_ref().filter(|c| c.at.elapsed() < WATCHER_EXTERNAL_TTL).map(|c| c.rows.clone())
+}
+
 /// Serve a peer messaging socket for every running external session, forwarding frames through its `SessionSource`.
 pub async fn inboxes(pool: Arc<Pool>) {
     use std::os::unix::fs::PermissionsExt;
     let mut open: HashMap<PathBuf, (Arc<Mutex<Live>>, tokio::task::JoinHandle<()>)> = HashMap::new();
     loop {
-        let p = pool.clone();
-        let rows = tokio::task::spawn_blocking(move || {
-            let own = p.own_sessions();
-            let mut rows = vec![];
-            for src in sources() {
-                rows.extend(src.inbox_rows(&own));
-            }
-            rows
-        })
-        .await
-        .unwrap_or_default();
+        let rows = if let Some(cached) = fresh_watcher_external() {
+            cached
+        } else {
+            let p = pool.clone();
+            tokio::task::spawn_blocking(move || {
+                let own = p.own_sessions();
+                with_proc_snapshot(|| {
+                    let mut rows = vec![];
+                    for src in sources() {
+                        rows.extend(src.inbox_rows(&own));
+                    }
+                    rows
+                })
+            })
+            .await
+            .unwrap_or_default()
+        };
         let id = |r: &Live| inbox_path(&r.kind, &r.session_id);
         open.retain(|path, (_, task)| {
             let keep = rows.iter().any(|r| &id(r) == path);
@@ -411,7 +494,10 @@ pub async fn inboxes(pool: Arc<Pool>) {
             let task = tokio::spawn(serve_inbox(listener, slot.clone(), pool.clone()));
             open.insert(path, (slot, task));
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = WATCHER_EXTERNAL_WAKE.notified() => {}
+        }
     }
 }
 
@@ -606,9 +692,11 @@ fn viewers(out: &mut [Live], clients: &[i64], showing: &dyn Fn(i64) -> Vec<Strin
 /// The running sessions with the external providers' sessions after them.
 pub fn all(own: &Own) -> Vec<Live> {
     let mut rows = live(own);
-    for src in sources() {
-        rows.extend(src.scan(own));
-    }
+    with_proc_snapshot(|| {
+        for src in sources() {
+            rows.extend(src.scan(own));
+        }
+    });
     rows
 }
 
@@ -863,7 +951,13 @@ pub fn running_output(pid: i64, lines: usize) -> Vec<String> {
 }
 
 /// A screen question read, by pid: the status time it was read at, and the question.
-type ScreenAsks = HashMap<i64, (f64, Option<Value>)>;
+#[derive(Default)]
+struct ScreenAsks {
+    map: HashMap<i64, (f64, Option<Value>)>,
+    last_used: Option<Instant>,
+}
+
+const SCREEN_ASKS_IDLE: Duration = Duration::from_secs(120);
 static SCREEN_ASKS: LazyLock<Mutex<ScreenAsks>> = LazyLock::new(Default::default);
 
 /// The question a waiting session shows on screen, read once per status change.
@@ -873,31 +967,52 @@ pub fn screen_ask(rec: &Value, pid: i64) -> Option<Value> {
     if rec["status"] != "waiting" || terminal::reachable(pid).is_some() {
         return None;
     }
-    if let Some((t, ask)) = SCREEN_ASKS.lock().unwrap().get(&pid)
-        && *t == at
     {
-        return ask.clone();
+        let mut cache = SCREEN_ASKS.lock().unwrap();
+        if let Some((t, ask)) = cache.map.get(&pid)
+            && *t == at
+        {
+            let res = ask.clone();
+            cache.last_used = Some(Instant::now());
+            return res;
+        }
     }
     let ask = terminal::screen_sync(pid).ok().and_then(|text| terminal::question(&text));
     let mut cache = SCREEN_ASKS.lock().unwrap();
-    if cache.len() >= 100 {
-        let first = cache.keys().next().copied();
-        first.map(|k| cache.remove(&k));
+    if cache.map.len() >= 100 {
+        let first = cache.map.keys().next().copied();
+        first.map(|k| cache.map.remove(&k));
     }
-    cache.insert(pid, (at, ask.clone()));
+    cache.map.insert(pid, (at, ask.clone()));
+    cache.last_used = Some(Instant::now());
     ask
 }
 
 /// Read the screen fresh next time: the cached question may predate a new one.
 pub fn forget_screen(pid: i64) {
-    SCREEN_ASKS.lock().unwrap().remove(&pid);
+    SCREEN_ASKS.lock().unwrap().map.remove(&pid);
 }
 
-/// Drop cached screen prompts when idle so closed sessions do not stay in RAM.
-pub fn evict_idle() {
-    let mut asks = SCREEN_ASKS.lock().unwrap();
-    asks.clear();
-    asks.shrink_to_fit();
+/// Drop cached screen prompts and stale external-session cache after idle TTL; returns true if anything was evicted.
+pub fn evict_idle() -> bool {
+    let mut evicted = false;
+    {
+        let mut asks = SCREEN_ASKS.lock().unwrap();
+        if asks.last_used.is_some_and(|t| t.elapsed() >= SCREEN_ASKS_IDLE) {
+            evicted |= !asks.map.is_empty();
+            asks.map.clear();
+            asks.map.shrink_to_fit();
+            asks.last_used = None;
+        }
+    }
+    {
+        let mut ext = WATCHER_EXTERNAL.lock().unwrap();
+        if ext.as_ref().is_some_and(|c| c.at.elapsed() >= WATCHER_EXTERNAL_IDLE) {
+            *ext = None;
+            evicted = true;
+        }
+    }
+    evicted
 }
 
 /// Whether the user's list leaves a session out: seimei's own and parked terminals.
@@ -975,17 +1090,22 @@ fn listing_with_targets(own: &Own) -> (Vec<Value>, Vec<FollowTarget>) {
             // The process whose window shows it: its own, or a parked terminal's.
             "screen": s.screen_pid(), "proc_start": rec["procStart"], "reach": reach, "stoppable": stoppable}));
     }
-    for src in sources() {
-        for s in src.scan(own) {
-            let project = if s.cwd.is_empty() || s.cwd == home {
-                Value::Null
-            } else {
-                json!(project_of(&format!("{}/x", s.cwd)))
-            };
-            out.push(outside_row(&s, project));
-            targets.push(FollowTarget::External { pid: s.pid, kind: src.kind(), row: Box::new(s) });
+    let mut external_rows = vec![];
+    with_proc_snapshot(|| {
+        for src in sources() {
+            for s in src.scan(own) {
+                external_rows.push(s.clone());
+                let project = if s.cwd.is_empty() || s.cwd == home {
+                    Value::Null
+                } else {
+                    json!(project_of(&format!("{}/x", s.cwd)))
+                };
+                out.push(outside_row(&s, project));
+                targets.push(FollowTarget::External { pid: s.pid, kind: src.kind(), row: Box::new(s) });
+            }
         }
-    }
+    });
+    update_watcher_external(external_rows);
     (out, targets)
 }
 
@@ -2054,5 +2174,18 @@ mod tests {
         let _ = child.wait();
         assert!(how.contains("SIGTERM") || how.contains("exited"), "{how}");
         assert!(!procfs::alive(pid));
+    }
+
+    #[test]
+    fn proc_snapshot_shares_one_sweep_across_multiple_scan_calls() {
+        let before = PROC_SWEEPS.load(Ordering::Relaxed);
+        let (a, b, c) = with_proc_snapshot(|| {
+            let x: Vec<i64> = scan_proc_fds(|_| false, |pid, _, out| out.push(pid));
+            let y: Vec<i64> = scan_proc_fds(|_| false, |pid, _, out| out.push(pid));
+            let z: Vec<i64> = scan_proc_fds(|_| false, |pid, _, out| out.push(pid));
+            (x, y, z)
+        });
+        assert!(a.is_empty() && b.is_empty() && c.is_empty());
+        assert_eq!(PROC_SWEEPS.load(Ordering::Relaxed), before + 1, "three scans must share one /proc sweep");
     }
 }
