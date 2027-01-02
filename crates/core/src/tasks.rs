@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::events::EventLog;
-use crate::util::{local_time, now, save_json};
+use crate::util::{JsonSaver, local_time, now};
 
 pub const STATES: [&str; 6] = ["open", "running", "asks", "review", "paused", "done"];
 /// The owner of items the user does themselves.
@@ -168,6 +168,8 @@ fn seed() -> Data {
 /// The board in tasks.json; every change is saved and sent to the pages at once.
 pub struct Board {
     path: PathBuf,
+    saver: JsonSaver,
+    archive_saver: JsonSaver,
     events: Option<Arc<EventLog>>,
     data: Data,
     /// Count of done tasks stored on disk in tasks-archive.json; the archive itself is loaded on demand.
@@ -197,6 +199,7 @@ impl Board {
     }
 
     fn load_archive(&self) -> Vec<Task> {
+        self.archive_saver.flush();
         Board::load_archive_at(&self.archive_path())
     }
 
@@ -213,8 +216,17 @@ impl Board {
             .ok()
             .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
             .unwrap_or_else(seed);
-        let archived_count = Board::count_archive_at(&path.with_file_name("tasks-archive.json"));
-        let mut b = Board { path: path.into(), events, data, archived_count, worker_drift: Default::default() };
+        let archive_path = path.with_file_name("tasks-archive.json");
+        let archived_count = Board::count_archive_at(&archive_path);
+        let mut b = Board {
+            path: path.into(),
+            saver: JsonSaver::new(path),
+            archive_saver: JsonSaver::new(&archive_path),
+            events,
+            data,
+            archived_count,
+            worker_drift: Default::default(),
+        };
         if !path.exists() || b.sweep(now()) {
             b.save();
         }
@@ -239,11 +251,17 @@ impl Board {
     }
 
     fn save(&self) {
-        save_json(&self.path, &self.data);
+        self.saver.save_owned(self.data.clone());
     }
 
     fn save_archive(&self, archive: &[Task]) {
-        save_json(&self.archive_path(), &archive);
+        self.archive_saver.save_owned(archive.to_vec());
+    }
+
+    /// Writes any debounced tasks.json or archive save now.
+    pub fn flush_save(&self) {
+        self.saver.flush();
+        self.archive_saver.flush();
     }
 
     fn changed(&mut self) {

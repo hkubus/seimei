@@ -22,7 +22,7 @@ use crate::events::EventLog;
 use crate::plugins::Plugins;
 use crate::procfs;
 use crate::push::Push;
-use crate::util::{as_text, chars, hex, local_time, now, random_bytes, read_json, save_json};
+use crate::util::{JsonSaver, as_text, chars, hex, local_time, now, random_bytes, read_json};
 
 pub const TRIGGERS: [(&str, &str); 12] = [
     ("shikigami_done", "a shikigami (target: its name, or * for any) finishes its task"),
@@ -444,6 +444,8 @@ fn tail(path: &Path) -> String {
 
 pub struct Watches {
     path: PathBuf,
+    saver: JsonSaver,
+    save_serial: Mutex<()>,
     push: Arc<Push>,
     /// The dispatcher hears a line.
     tell: Line,
@@ -480,6 +482,8 @@ impl Watches {
         let rules = read_json(path).and_then(|v| v.as_array().cloned()).unwrap_or_default();
         Watches {
             path: path.into(),
+            saver: JsonSaver::new(path),
+            save_serial: Mutex::new(()),
             push,
             tell,
             rules: Mutex::new(rules),
@@ -497,6 +501,17 @@ impl Watches {
             recently_bundled: Mutex::default(),
             ended: Arc::default(),
         }
+    }
+
+    fn save(&self) {
+        let _serial = self.save_serial.lock().unwrap();
+        let snap = self.rules.lock().unwrap().clone();
+        self.saver.save_owned(snap);
+    }
+
+    /// Writes any debounced watches.json save now.
+    pub fn flush_save(&self) {
+        self.saver.flush();
     }
 
     /// The commands' output and exit files, made when missing.
@@ -525,27 +540,31 @@ impl Watches {
         {
             let mut rules = self.rules.lock().unwrap();
             rules.push(rule.clone());
-            save_json(&self.path, &*rules);
         }
+        self.save();
         // Those it waits on may all have ended already (or ended between snapshotting and adding): refresh and fire now.
         if r.trigger == "shikigami_all_done" {
             if let Some(lookup) = self.worker_state.get() {
-                let mut rules = self.rules.lock().unwrap();
-                if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
-                    let mut moved = false;
-                    for w in stored["shikigami"].as_array_mut().into_iter().flatten() {
-                        let id = w["id"].as_str().unwrap_or("");
-                        if let Some(state) = lookup(id)
-                            && w["state"].as_str() != Some(state.as_str())
-                        {
-                            w["state"] = json!(state);
-                            moved = true;
+                let mut moved = false;
+                {
+                    let mut rules = self.rules.lock().unwrap();
+                    if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
+                        for w in stored["shikigami"].as_array_mut().into_iter().flatten() {
+                            let id = w["id"].as_str().unwrap_or("");
+                            if let Some(state) = lookup(id)
+                                && w["state"].as_str() != Some(state.as_str())
+                            {
+                                w["state"] = json!(state);
+                                moved = true;
+                            }
+                        }
+                        if moved {
+                            rule["shikigami"] = stored["shikigami"].clone();
                         }
                     }
-                    if moved {
-                        rule["shikigami"] = stored["shikigami"].clone();
-                        save_json(&self.path, &*rules);
-                    }
+                }
+                if moved {
+                    self.save();
                 }
             }
             if self.all_ended(&rule) {
@@ -554,22 +573,26 @@ impl Watches {
         }
         if r.trigger == "session_all_idle" {
             if let Some(lookup) = self.session_state.get() {
-                let mut rules = self.rules.lock().unwrap();
-                if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
-                    let mut moved = false;
-                    for s in stored["sessions"].as_array_mut().into_iter().flatten() {
-                        let id = s["id"].as_str().unwrap_or("");
-                        if let Some(state) = lookup(id)
-                            && s["state"].as_str() != Some(state.as_str())
-                        {
-                            s["state"] = json!(state);
-                            moved = true;
+                let mut moved = false;
+                {
+                    let mut rules = self.rules.lock().unwrap();
+                    if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
+                        for s in stored["sessions"].as_array_mut().into_iter().flatten() {
+                            let id = s["id"].as_str().unwrap_or("");
+                            if let Some(state) = lookup(id)
+                                && s["state"].as_str() != Some(state.as_str())
+                            {
+                                s["state"] = json!(state);
+                                moved = true;
+                            }
+                        }
+                        if moved {
+                            rule["sessions"] = stored["sessions"].clone();
                         }
                     }
-                    if moved {
-                        rule["sessions"] = stored["sessions"].clone();
-                        save_json(&self.path, &*rules);
-                    }
+                }
+                if moved {
+                    self.save();
                 }
             }
             if self.all_sessions_idle(&rule) {
@@ -730,18 +753,20 @@ impl Watches {
 
     /// Reassigns watch rules owned by a deleted thread back to Main so active watches still fire.
     pub fn reassign_owner(&self, deleted_thread: &str) {
-        let mut rules = self.rules.lock().unwrap();
         let mut changed = false;
-        for r in rules.iter_mut() {
-            if r["owner_thread"].as_str() == Some(deleted_thread) {
-                if let Some(o) = r.as_object_mut() {
-                    o.remove("owner_thread");
+        {
+            let mut rules = self.rules.lock().unwrap();
+            for r in rules.iter_mut() {
+                if r["owner_thread"].as_str() == Some(deleted_thread) {
+                    if let Some(o) = r.as_object_mut() {
+                        o.remove("owner_thread");
+                    }
+                    changed = true;
                 }
-                changed = true;
             }
         }
         if changed {
-            save_json(&self.path, &*rules);
+            self.save();
         }
     }
 
@@ -869,9 +894,9 @@ impl Watches {
                     ready.push(r.clone());
                 }
             }
-            if any_moved {
-                save_json(&self.path, &*rules);
-            }
+        }
+        if any_moved {
+            self.save();
         }
         for r in ready {
             self.all_ended(&r);
@@ -940,9 +965,9 @@ impl Watches {
                     ready.push(r.clone());
                 }
             }
-            if any_moved {
-                save_json(&self.path, &*rules);
-            }
+        }
+        if any_moved {
+            self.save();
         }
         for r in ready {
             self.all_sessions_idle(&r);
@@ -1000,12 +1025,14 @@ impl Watches {
 
     /// Takes a rule out if it is still there; false when another check took it first.
     fn take(&self, id: &Value) -> bool {
-        let mut rules = self.rules.lock().unwrap();
-        let n = rules.len();
-        rules.retain(|r| r["id"] != *id);
-        let removed = rules.len() < n;
+        let removed = {
+            let mut rules = self.rules.lock().unwrap();
+            let n = rules.len();
+            rules.retain(|r| r["id"] != *id);
+            rules.len() < n
+        };
         if removed {
-            save_json(&self.path, &*rules);
+            self.save();
         }
         removed
     }
@@ -1071,10 +1098,20 @@ impl Watches {
                 Some(e) => {
                     // The next run counts from now: a long time down fires once, not once per missed time.
                     let next = when + e * (((at - when) / e).floor() + 1.0);
-                    let mut rules = self.rules.lock().unwrap();
-                    let Some(x) = rules.iter_mut().find(|x| x["id"] == r["id"]) else { continue };
-                    x["due"] = json!(next);
-                    save_json(&self.path, &*rules);
+                    let updated = {
+                        let mut rules = self.rules.lock().unwrap();
+                        match rules.iter_mut().find(|x| x["id"] == r["id"]) {
+                            Some(x) => {
+                                x["due"] = json!(next);
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    if !updated {
+                        continue;
+                    }
+                    self.save();
                 }
                 None if !self.take(&r["id"]) => continue,
                 None => {}
@@ -1089,13 +1126,23 @@ impl Watches {
                 let first_baseline = prev_hash.is_none() && !failed;
                 let changed = prev_hash.is_some() && prev_hash != Some(res.stdout_hash.as_str());
                 if every.is_some() {
-                    let mut rules = self.rules.lock().unwrap();
-                    let Some(x) = rules.iter_mut().find(|x| x["id"] == r["id"]) else { continue };
-                    x["last_checked"] = json!(at);
-                    x["last_exit"] = res.exit_code.map_or(Value::Null, |c| json!(c));
-                    x["last_hash"] = json!(res.stdout_hash);
-                    x["last_output"] = json!(chars(&res.stdout, CHECK_OUT_CHARS));
-                    save_json(&self.path, &*rules);
+                    let updated = {
+                        let mut rules = self.rules.lock().unwrap();
+                        match rules.iter_mut().find(|x| x["id"] == r["id"]) {
+                            Some(x) => {
+                                x["last_checked"] = json!(at);
+                                x["last_exit"] = res.exit_code.map_or(Value::Null, |c| json!(c));
+                                x["last_hash"] = json!(res.stdout_hash);
+                                x["last_output"] = json!(chars(&res.stdout, CHECK_OUT_CHARS));
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    if !updated {
+                        continue;
+                    }
+                    self.save();
                 }
                 if first_baseline || (!failed && !changed) {
                     continue;
@@ -1154,11 +1201,14 @@ impl Watches {
 
     /// After a reboot: every after_reboot rule, taken out.
     pub fn take_after_reboot(&self) -> Vec<Value> {
-        let mut rules = self.rules.lock().unwrap();
-        let (taken, kept): (Vec<Value>, Vec<Value>) = rules.drain(..).partition(|r| r["trigger"] == "after_reboot");
-        *rules = kept;
+        let taken = {
+            let mut rules = self.rules.lock().unwrap();
+            let (taken, kept): (Vec<Value>, Vec<Value>) = rules.drain(..).partition(|r| r["trigger"] == "after_reboot");
+            *rules = kept;
+            taken
+        };
         if !taken.is_empty() {
-            save_json(&self.path, &*rules);
+            self.save();
         }
         taken
     }
@@ -1174,11 +1224,11 @@ impl Watches {
             let mut rules = self.rules.lock().unwrap();
             let (taken, kept): (Vec<Value>, Vec<Value>) = rules.drain(..).partition(due);
             *rules = kept;
-            if !taken.is_empty() {
-                save_json(&self.path, &*rules);
-            }
             taken
         };
+        if !taken.is_empty() {
+            self.save();
+        }
         let brand = self.push.brand();
         let what =
             if deploy.is_empty() { format!("{brand} restarted.") } else { format!("{brand} restarted. {deploy}") };
@@ -1195,11 +1245,20 @@ impl Watches {
 
     /// Records the last check timestamp on an existing watch rule without waking the dispatcher.
     pub fn record_checked(&self, id: &str, at: f64) -> bool {
-        let mut rules = self.rules.lock().unwrap();
-        let Some(r) = rules.iter_mut().find(|r| r["id"] == id) else { return false };
-        r["last_checked"] = json!(at);
-        save_json(&self.path, &*rules);
-        true
+        let found = {
+            let mut rules = self.rules.lock().unwrap();
+            match rules.iter_mut().find(|r| r["id"] == id) {
+                Some(r) => {
+                    r["last_checked"] = json!(at);
+                    true
+                }
+                None => false,
+            }
+        };
+        if found {
+            self.save();
+        }
+        found
     }
 
     /// Removes a rule; a command_exits rule's command is stopped with it.
@@ -1616,10 +1675,12 @@ impl Watches {
             let gone: Vec<Value> = rules.iter().filter(|r| past(r)).cloned().collect();
             if !gone.is_empty() {
                 rules.retain(|r| !past(r));
-                save_json(&self.path, &*rules);
             }
             gone
         };
+        if !gone.is_empty() {
+            self.save();
+        }
         for r in gone {
             let owner = r["owner_thread"].as_str().filter(|s| !s.is_empty());
             self.dispatch_tell(

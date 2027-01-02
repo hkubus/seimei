@@ -16,7 +16,7 @@ use crate::cost::{Cost, Spend};
 use crate::events::EventLog;
 use crate::sessions::Own;
 use crate::usage_cache::{HarnessCache, HarnessRollup, SessionSummary};
-use crate::util::{append_line, local_time, now, read_json, save_json};
+use crate::util::{JsonSaver, append_line, local_time, now, read_json};
 use crate::workers::{Agent, harness};
 
 const CODEX_KIND: &str = "codex";
@@ -260,7 +260,8 @@ impl AgyState {
 /// usage.json: per harness, its windows as last read, the warnings given and the 5-hour history; and today's tokens per session.
 /// Each harness keeps its own windows: one harness's reading never replaces another's.
 pub struct Usage {
-    path: PathBuf,
+    saver: JsonSaver,
+    save_serial: Mutex<()>,
     /// rate-limits.jsonl: every reading as it came, with its time, harness and session, so the windows' course can be shown.
     log: PathBuf,
     events: Option<Arc<EventLog>>,
@@ -314,7 +315,8 @@ impl Usage {
             }
         }
         Usage {
-            path,
+            saver: JsonSaver::new(&path),
+            save_serial: Mutex::new(()),
             log: state.join("rate-limits.jsonl"),
             events,
             data: Mutex::new(data),
@@ -324,10 +326,22 @@ impl Usage {
         }
     }
 
-    /// Drop idle in-memory transcript caches for non-default harnesses.
-    pub fn evict_idle(&self) {
-        self.agy.tally.lock().unwrap().evict_idle();
-        self.codex.lock().unwrap().evict_idle();
+    /// Drop idle in-memory transcript caches for non-default harnesses; returns true if anything was evicted.
+    pub fn evict_idle(&self) -> bool {
+        let a = self.agy.tally.lock().unwrap().evict_idle();
+        let c = self.codex.lock().unwrap().evict_idle();
+        a || c
+    }
+
+    /// Writes any debounced usage.json save now.
+    pub fn flush_save(&self) {
+        self.saver.flush();
+    }
+
+    fn persist(&self) {
+        let _serial = self.save_serial.lock().unwrap();
+        let snap = self.data.lock().unwrap().clone();
+        self.saver.save_owned(snap);
     }
 
     /// An older usage.json held one harness's windows at the top level: they move under that harness.
@@ -575,10 +589,10 @@ impl Usage {
         out
     }
 
-    fn changed(&self, d: &mut Value) {
-        save_json(&self.path, d);
+    fn changed(&self, flash_snap: Value) {
+        self.persist();
         if let Some(ev) = &self.events {
-            ev.flash(self.snap(d));
+            ev.flash(flash_snap);
         }
     }
 
@@ -594,22 +608,25 @@ impl Usage {
         if let Err(e) = append_line(&self.log, &line.to_string()) {
             eprintln!("seimei: usage: {}: {e}", self.log.display());
         }
-        let mut d = self.data.lock().unwrap();
-        Usage::entry(&mut d, key)["windows"] = Value::Object(windows.clone());
-        for (wkey, w) in &windows {
-            let Some(used) = w["utilization"].as_f64() else { continue };
-            let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
-            if let Some(r) = resets.filter(|_| wkey == "five_hour") {
-                peak(&mut Usage::entry(&mut d, key)["history"], r, used);
+        let snap = {
+            let mut d = self.data.lock().unwrap();
+            Usage::entry(&mut d, key)["windows"] = Value::Object(windows.clone());
+            for (wkey, w) in &windows {
+                let Some(used) = w["utilization"].as_f64() else { continue };
+                let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
+                if let Some(r) = resets.filter(|_| wkey == "five_hour") {
+                    peak(&mut Usage::entry(&mut d, key)["history"], r, used);
+                }
+                let label = Usage::warn_label(&d, key, window_label(wkey, w));
+                self.warn(&mut d, key, wkey, &label, used, resets);
             }
-            let label = Usage::warn_label(&d, key, window_label(wkey, w));
-            self.warn(&mut d, key, wkey, &label, used, resets);
-        }
-        let h = Usage::entry(&mut d, key);
-        h["source"] = json!(key);
-        h["status"] = json!(status);
-        h["updated"] = json!(now());
-        self.changed(&mut d);
+            let h = Usage::entry(&mut d, key);
+            h["source"] = json!(key);
+            h["status"] = json!(status);
+            h["updated"] = json!(now());
+            self.snap(&mut d)
+        };
+        self.changed(snap);
     }
 
     /// From a rate-limit event of one harness (from: the dispatcher, "seimei", or a shikigami's name; session: its session id): every window's share used and its reset.
@@ -620,30 +637,33 @@ impl Usage {
         if let Err(e) = append_line(&self.log, &line.to_string()) {
             eprintln!("seimei: usage: {}: {e}", self.log.display());
         }
-        let mut d = self.data.lock().unwrap();
-        let mut windows = raw["unifiedWindows"].as_object().cloned().unwrap_or_default();
-        if windows.is_empty()
-            && let Some(kind) = raw["rateLimitType"].as_str().filter(|k| !k.is_empty())
-            && !raw["utilization"].is_null()
-        {
-            windows.insert(kind.into(), json!({"utilization": raw["utilization"], "resetsAt": raw["resetsAt"]}));
-        }
-        for (wkey, w) in windows {
-            let Some(used) = w["utilization"].as_f64() else { continue };
-            let resets = w["resetsAt"].as_f64();
-            let h = Usage::entry(&mut d, key);
-            h["windows"][&wkey] = json!({"utilization": w["utilization"], "resets_at": w["resetsAt"]});
-            if let Some(r) = resets.filter(|_| wkey == "five_hour") {
-                peak(&mut h["history"], r, used);
+        let snap = {
+            let mut d = self.data.lock().unwrap();
+            let mut windows = raw["unifiedWindows"].as_object().cloned().unwrap_or_default();
+            if windows.is_empty()
+                && let Some(kind) = raw["rateLimitType"].as_str().filter(|k| !k.is_empty())
+                && !raw["utilization"].is_null()
+            {
+                windows.insert(kind.into(), json!({"utilization": raw["utilization"], "resetsAt": raw["resetsAt"]}));
             }
-            let label = Usage::warn_label(&d, key, name(&wkey));
-            self.warn(&mut d, key, &wkey, &label, used, resets);
-        }
-        let h = Usage::entry(&mut d, key);
-        h["source"] = Value::Null;
-        h["status"] = raw["status"].clone();
-        h["updated"] = json!(now());
-        self.changed(&mut d);
+            for (wkey, w) in windows {
+                let Some(used) = w["utilization"].as_f64() else { continue };
+                let resets = w["resetsAt"].as_f64();
+                let h = Usage::entry(&mut d, key);
+                h["windows"][&wkey] = json!({"utilization": w["utilization"], "resets_at": w["resetsAt"]});
+                if let Some(r) = resets.filter(|_| wkey == "five_hour") {
+                    peak(&mut h["history"], r, used);
+                }
+                let label = Usage::warn_label(&d, key, name(&wkey));
+                self.warn(&mut d, key, &wkey, &label, used, resets);
+            }
+            let h = Usage::entry(&mut d, key);
+            h["source"] = Value::Null;
+            h["status"] = raw["status"].clone();
+            h["updated"] = json!(now());
+            self.snap(&mut d)
+        };
+        self.changed(snap);
     }
 
     /// One chat note per threshold per window period.
@@ -726,12 +746,15 @@ impl Usage {
     /// Add one finished turn's tokens to today's tally. key: the session's harness (see `harness_key`).
     /// A session seen for the first time only counts when it is fresh; otherwise its totals hold history from before seimei watched it.
     pub fn turn(&self, label: &str, key: &str, session: &str, model_usage: Option<&Value>, fresh: bool) {
-        let mut d = self.data.lock().unwrap();
-        let (dirty, flash) = Usage::apply_turn(&mut d, label, key, session, model_usage, fresh);
-        if flash {
-            self.changed(&mut d);
+        let (dirty, flash_snap) = {
+            let mut d = self.data.lock().unwrap();
+            let (dirty, flash) = Usage::apply_turn(&mut d, label, key, session, model_usage, fresh);
+            (dirty, flash.then(|| self.snap(&mut d)))
+        };
+        if let Some(snap) = flash_snap {
+            self.changed(snap);
         } else if dirty {
-            save_json(&self.path, &*d);
+            self.persist();
         }
     }
 
@@ -767,14 +790,16 @@ impl Usage {
             }
         }
         let Ok(val) = serde_json::to_value(AgyCacheState { step: last, prior_totals }) else { return };
-        let mut d = self.data.lock().unwrap();
-        let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
-        if cache.contains_key(session) {
-            return;
+        {
+            let mut d = self.data.lock().unwrap();
+            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
+            if cache.contains_key(session) {
+                return;
+            }
+            cache.insert(session.into(), val);
+            cap_map(cache, 300);
         }
-        cache.insert(session.into(), val);
-        cap_map(cache, 300);
-        save_json(&self.path, &*d);
+        self.persist();
     }
 
     /// Check new `PLANNER_RESPONSE` steps for an Antigravity session and return any prompt cache invalidation notices.
@@ -813,12 +838,14 @@ impl Usage {
         if let Some(last) = steps.last().cloned()
             && let Ok(val) = serde_json::to_value(AgyCacheState { step: last, prior_totals })
         {
-            let mut d = self.data.lock().unwrap();
-            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
-            cache.shift_remove(session);
-            cache.insert(session.into(), val);
-            cap_map(cache, 300);
-            save_json(&self.path, &*d);
+            {
+                let mut d = self.data.lock().unwrap();
+                let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
+                cache.shift_remove(session);
+                cache.insert(session.into(), val);
+                cap_map(cache, 300);
+            }
+            self.persist();
         }
         notices
     }
