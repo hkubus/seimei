@@ -1690,12 +1690,26 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
         let threads = app.threads.list();
         let workers = app.pool.all();
         let mut sources = Vec::with_capacity(1 + threads.len() + workers.len());
-        sources.push(LogSource { kind: "chat", id: String::new(), name: String::new(), log: &app.events });
+        let chat_hint =
+            app.events.before(None, 1).last().and_then(|e| e["t"].as_f64()).filter(|&t| t.is_finite() && t > 0.0);
+        sources.push(LogSource {
+            kind: "chat",
+            id: String::new(),
+            name: String::new(),
+            log: &app.events,
+            newest_hint: chat_hint,
+        });
         for t in &threads {
-            sources.push(LogSource { kind: "thread", id: t.id.clone(), name: t.name(), log: &t.log });
+            let m = t.meta();
+            let t_hint = t.last_t().max(m.updated);
+            let newest_hint = (!t.dispatcher.busy() && t_hint > 0.0).then_some(t_hint);
+            sources.push(LogSource { kind: "thread", id: t.id.clone(), name: m.name, log: &t.log, newest_hint });
         }
         for w in &workers {
-            sources.push(LogSource { kind: "worker", id: w.id.clone(), name: w.name(), log: &w.log });
+            let rec = w.rec();
+            let active = seimei_core::workers::ACTIVE.contains(&rec.state.as_str()) || rec.state == "starting";
+            let newest_hint = (!active && rec.updated > 0.0).then_some(rec.updated);
+            sources.push(LogSource { kind: "worker", id: w.id.clone(), name: rec.name, log: &w.log, newest_hint });
         }
         let (hits, more) = search_logs(&sources, &query, before, HITS);
         json!({"hits": hits, "more": more})
@@ -2113,19 +2127,20 @@ async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiRe
     Ok(ok(json!({"ok": true})))
 }
 
-/// An image: ?w=thumb for the chat-sized one, ?download=1 for the original as a download.
+/// An image: ?w=thumb for the chat-sized one, ?w=grid for a 384px gallery thumbnail, ?download=1 for the original as a download.
 async fn file(
     State(app): Shared,
     UrlPath(name): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let thumb = q.get("w").map(String::as_str) == Some("thumb");
+    let variant = q.get("w").map(String::as_str);
+    let is_thumb = matches!(variant, Some("thumb" | "grid"));
     let files = app.files.clone();
     let n = name.clone();
-    let path = if thumb {
-        tokio::task::spawn_blocking(move || files.thumb(&n)).await.ok().flatten()
-    } else {
-        app.files.path(&name)
+    let path = match variant {
+        Some("thumb") => tokio::task::spawn_blocking(move || files.thumb(&n)).await.ok().flatten(),
+        Some("grid") => tokio::task::spawn_blocking(move || files.grid_thumb(&n)).await.ok().flatten(),
+        _ => app.files.path(&name),
     };
     let Some(path) = path else { return not_found().await };
     let Some((body, size)) = stream_file(&path).await else { return not_found().await };
@@ -2139,7 +2154,7 @@ async fn file(
         body,
     )
         .into_response();
-    if q.get("download").is_some_and(|d| !d.is_empty()) && !thumb {
+    if q.get("download").is_some_and(|d| !d.is_empty()) && !is_thumb {
         let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let slug = seimei_core::brand::slug(&app.brand);
         let v = format!("attachment; filename=\"{slug}-{}{ext}\"", seimei_core::util::cut(&name, 8));

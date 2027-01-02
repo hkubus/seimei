@@ -21,6 +21,8 @@ pub struct LogSource<'a> {
     pub id: String,
     pub name: String,
     pub log: &'a EventLog,
+    /// Optional in-RAM newest timestamp hint (e.g. `rec.updated`) to sort and skip stale logs without opening them.
+    pub newest_hint: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -52,8 +54,13 @@ struct TimeRow {
     t: f64,
 }
 
+#[cfg(test)]
+static TAIL_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The newest timestamp a log can hold and its file mtime, read from the tail without scanning the file.
 fn newest_time(log: &EventLog) -> (f64, f64) {
+    #[cfg(test)]
+    TAIL_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Ok(mut file) = std::fs::File::open(log.path()) else { return (0.0, 0.0) };
     let Ok(meta) = file.metadata() else { return (0.0, 0.0) };
     let mtime = meta
@@ -179,14 +186,17 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
         .iter()
         .enumerate()
         .map(|(i, src)| {
-            let (newest, mtime) = newest_time(src.log);
+            let (newest, mtime) = match src.newest_hint.filter(|t| t.is_finite() && *t > 0.0) {
+                Some(t) => (t, t),
+                None => newest_time(src.log),
+            };
             (i, newest, mtime)
         })
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
     for (s_idx, newest, _) in order {
         if more && floor_t.is_some_and(|ft| newest < ft) {
-            continue;
+            break;
         }
         let src = &sources[s_idx];
         src.log.for_each_line_rev(|line| {
@@ -370,7 +380,7 @@ mod tests {
             let sources: Vec<LogSource<'_>> = self
                 .entries
                 .iter()
-                .map(|(kind, id, log)| LogSource { kind, id: id.clone(), name: id.clone(), log })
+                .map(|(kind, id, log)| LogSource { kind, id: id.clone(), name: id.clone(), log, newest_hint: None })
                 .collect();
             search_logs(&sources, query, before, limit)
         }
@@ -593,5 +603,47 @@ mod tests {
         let (page, more) = logs.search("deal", None, 2);
         assert_eq!(ids(&page), [("chat".to_string(), 2), ("thread".to_string(), 1)]);
         assert!(more);
+    }
+
+    #[test]
+    fn newest_hint_skips_stale_logs_without_opening_them() {
+        let logs = TestLogs::new(&[
+            (
+                "chat",
+                "",
+                vec![
+                    ev(1, 5.0, "user", "deal older in chat"),
+                    ev(2, 10.0, "user", "deal page two"),
+                    ev(3, 20.0, "user", "deal page one"),
+                ],
+            ),
+            // If this stale source were opened, its t=50.0 event would surface ahead of chat.
+            ("worker", "stale", vec![ev(99, 50.0, "assistant", "deal hidden in stale file")]),
+        ]);
+        let before_opens = TAIL_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+        let sources = vec![
+            LogSource {
+                kind: "chat",
+                id: String::new(),
+                name: String::new(),
+                log: &logs.entries[0].2,
+                newest_hint: Some(20.0),
+            },
+            LogSource {
+                kind: "worker",
+                id: "stale".into(),
+                name: "stale".into(),
+                log: &logs.entries[1].2,
+                newest_hint: Some(1.0),
+            },
+        ];
+        let (page, more) = search_logs(&sources, "deal", None, 2);
+        assert_eq!(ids(&page), [("chat".to_string(), 3), ("chat".to_string(), 2)]);
+        assert!(more);
+        assert_eq!(
+            TAIL_OPENS.load(std::sync::atomic::Ordering::Relaxed),
+            before_opens,
+            "sources with newest_hint must not open files for tail timestamp probing"
+        );
     }
 }
