@@ -216,7 +216,7 @@ fn tail_keep(text: &str, cap: usize) -> String {
     let cut = count - cap;
     let byte = text.char_indices().nth(cut).map_or(text.len(), |(i, _)| i);
     let slice = &text[byte..];
-    let start = slice.find("\n## ").map_or(byte, |i| byte + i + 1);
+    let start = slice.find("\n## ").filter(|i| *i <= slice.len() / 4).map_or(byte, |i| byte + i + 1);
     text[start..].trim_start().to_string()
 }
 
@@ -617,5 +617,15 @@ mod tests {
         assert!(compaction.contains("Standing rule one"), "{compaction}");
         assert!(compaction.contains("NEWEST-MARKER"), "{compaction}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_keep_ignores_a_heading_only_near_the_end() {
+        let text = format!("{}\n## tiny\nlast", "a".repeat(10_000));
+        let kept = tail_keep(&text, 8000);
+        assert!(kept.chars().count() > 7000, "late heading must not discard most of the tail");
+        let early = format!("{}\n## next\n{}", "a".repeat(200), "b".repeat(7900));
+        let kept = tail_keep(&early, 8000);
+        assert!(kept.starts_with("## next\n"), "{kept}");
     }
 }

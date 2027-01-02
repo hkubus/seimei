@@ -238,6 +238,11 @@ async fn swarm_tool_lifecycle_and_sharded_add() {
     assert_eq!(detail["title"], "demo");
     assert_eq!(detail["members"].as_array().unwrap().len(), 2);
     assert_eq!(detail["members"][0]["state"], "done");
+    assert!(detail.get("board").is_none(), "status omits the board by default: {detail}");
+    assert_eq!(detail["post_count"], json!(0));
+    let r = swarm(&rig.tools, json!({"action": "status", "swarm_id": id, "include_board": true})).await;
+    let detail_with_board: Value = serde_json::from_str(&said_text(&r)).unwrap();
+    assert_eq!(detail_with_board["board"].as_array().unwrap().len(), 0);
     let r = swarm(&rig.tools, json!({"action": "status"})).await;
     let list: Value = serde_json::from_str(&said_text(&r)).unwrap();
     assert_eq!(list["swarms"].as_array().unwrap().len(), 1);
@@ -252,6 +257,8 @@ async fn swarm_tool_lifecycle_and_sharded_add() {
     assert_eq!(s.board[0].mentions, vec!["scout-1".to_string()]);
     let w1c = w1.clone();
     assert!(until(20, || said_from(&w1c, 1).iter().any(|t| t.contains("You said:"))).await, "{:?}", said(&w1, 0));
+    let w1d = w1.clone();
+    assert!(until(20, || w1d.state() == "done").await, "{}", w1.state());
 
     // pause refuses new posts; resume takes them again; stop ends the swarm; close removes it.
     let r = swarm(&rig.tools, json!({"action": "pause", "swarm_id": id})).await;
@@ -346,6 +353,7 @@ async fn swarm_member_tools_post_read_and_hop_cap() {
     assert!(text.contains("woke beta"), "{text}");
     let s = rig.swarms.get(&id).unwrap();
     assert_eq!(s.hop_count, 1);
+    assert_eq!(s.board[0].text, "found it, @beta look");
     assert_eq!(s.board[0].from, "alpha");
     assert_eq!(s.board[0].mentions, vec!["beta".to_string()]);
     // beta was woken with the post as its next message.
@@ -355,6 +363,9 @@ async fn swarm_member_tools_post_read_and_hop_cap() {
         "{:?}",
         said(&wb, 0)
     );
+    let wb_said = said(&wb, 0);
+    assert!(wb_said.iter().any(|t| t.contains("found it, @beta look")), "{wb_said:?}");
+    assert!(wb_said.iter().any(|t| t.contains("since_id=0")), "{wb_said:?}");
 
     // The hop cap escalates to the coordinator instead of looping: post until the budget is spent.
     // (beta's wake-up turn echoes the post; it makes no post of its own.)

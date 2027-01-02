@@ -97,6 +97,7 @@ pub fn parse_mentions(text: &str, roster: &[String]) -> Vec<String> {
         }
         if let Some(ch) = marker
             && run >= 3
+            && (ch != b'`' || !rest.as_bytes()[run..].contains(&b'`'))
         {
             fence = Some((ch, run));
             plain.push('\n');
@@ -170,6 +171,8 @@ pub fn parse_mentions(text: &str, roster: &[String]) -> Vec<String> {
 pub struct Swarms {
     path: PathBuf,
     saver: JsonSaver,
+    /// Serializes snapshot-to-enqueue so an older list never overwrites a newer one.
+    save_serial: Mutex<()>,
     events: Arc<EventLog>,
     list: Mutex<Vec<Swarm>>,
     /// The pool, for the live member states in a row; set by the wiring once both exist.
@@ -185,6 +188,7 @@ impl Swarms {
         Arc::new(Swarms {
             path: path.into(),
             saver: JsonSaver::new(path),
+            save_serial: Mutex::new(()),
             events,
             list: Mutex::new(list),
             pool: OnceLock::new(),
@@ -200,6 +204,7 @@ impl Swarms {
     }
 
     fn save(&self) {
+        let _serial = self.save_serial.lock().unwrap();
         let list = self.list.lock().unwrap().clone();
         self.saver.save(&list);
     }
@@ -288,6 +293,21 @@ impl Swarms {
         );
         self.changed();
         Ok(swarm)
+    }
+
+    /// Removes members by worker id in one save; used to roll back a failed batch.
+    pub fn remove_members(&self, id: &str, worker_ids: &[String]) {
+        let mut list = self.list.lock().unwrap();
+        let Some(s) = list.iter_mut().find(|s| s.id == id) else { return };
+        let before = s.members.len();
+        s.members.retain(|m| !worker_ids.contains(&m.worker_id));
+        if s.members.len() == before {
+            return;
+        }
+        s.updated_at = now();
+        drop(list);
+        self.save();
+        self.changed();
     }
 
     /// Reassigns swarms owned by a deleted thread back to Main so future events still land cleanly.
@@ -442,10 +462,11 @@ impl Swarms {
         fresh
     }
 
-    /// The list snapshot the pages get on every change; boards stay out so snapshots stay small.
+    /// The list snapshot the pages get on every change, with boards for all clients.
     pub fn snapshot(&self, pool: &Pool) -> Value {
+        pool.refresh_cost_async();
         let spend = pool.cost.get().map(|c| c.sessions(0.0, f64::INFINITY));
-        let rows: Vec<Value> = self.all().iter().map(|s| row_impl(s, pool, spend.as_ref(), false)).collect();
+        let rows: Vec<Value> = self.all().iter().map(|s| row_impl(s, pool, spend.as_ref(), true)).collect();
         json!({"type": "swarms", "list": rows})
     }
 
@@ -539,11 +560,14 @@ pub fn board_page(s: &Swarm, since: u64, limit: usize, max_chars: usize) -> (Vec
     let total = all.len();
     let mut picked: Vec<(&SwarmPost, String)> = vec![];
     let mut used = 0usize;
+    let mut text_clipped = false;
     for p in all.iter().rev() {
         if limit > 0 && picked.len() >= limit {
             break;
         }
-        let text = if max_chars > 0 && p.text.chars().count() > max_chars {
+        let clipped = max_chars > 0 && p.text.chars().count() > max_chars;
+        let text = if clipped {
+            text_clipped = true;
             chars(&p.text, max_chars)
         } else {
             p.text.clone()
@@ -556,7 +580,7 @@ pub fn board_page(s: &Swarm, since: u64, limit: usize, max_chars: usize) -> (Vec
         picked.push((p, text));
     }
     picked.reverse();
-    let truncated = picked.len() < total;
+    let truncated = picked.len() < total || text_clipped;
     let posts = picked
         .into_iter()
         .map(|(p, text)| json!({"id": p.id, "from": p.from, "text": text, "mentions": p.mentions, "ts": p.ts}))
@@ -654,12 +678,13 @@ mod tests {
         assert_eq!(parse_mentions("```\n@all @scout-1\n```\n@fixer", &roster()), vec!["fixer"]);
         assert_eq!(parse_mentions("~~~\n@all\n~~~\n@scout-1", &roster()), vec!["scout-1"]);
         assert_eq!(parse_mentions("```rust\n@all\n```\n@coordinator", &roster()), vec!["coordinator"]);
+        assert_eq!(parse_mentions("```@all``` @fixer", &roster()), vec!["fixer"]);
         // An unmatched backtick is literal text, so later mentions still count.
         assert_eq!(parse_mentions("`broken @fixer", &roster()), vec!["fixer"]);
     }
 
     #[test]
-    fn title_lookup_and_snapshot_omit_board_but_detail_rows_keep_it() {
+    fn title_lookup_snapshot_keeps_board_and_summary_omits_it() {
         let dir = std::env::temp_dir().join(format!("seimei-swarm-snap-{}", crate::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
@@ -676,12 +701,30 @@ mod tests {
         let pool = Pool::new(&dir, "default", "test", parts).unwrap();
         let snap = swarms.snapshot(&pool);
         let snap_row = &snap["list"][0];
-        assert!(snap_row.get("board").is_none(), "snapshot rows omit the board: {snap_row}");
+        assert_eq!(snap_row["board"].as_array().unwrap().len(), 1, "snapshot keeps boards for clients");
         assert_eq!(snap_row["post_count"], json!(1));
         assert_eq!(snap_row["title"], json!("demo"));
-        let detail = row(&swarms.get(&s.id).unwrap(), &pool);
+        let current = swarms.get(&s.id).unwrap();
+        let summary = row_summary(&current, &pool);
+        assert!(summary.get("board").is_none(), "status summary omits the board: {summary}");
+        assert_eq!(summary["post_count"], json!(1));
+        let detail = row(&current, &pool);
         assert_eq!(detail["board"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn board_page_marks_text_clipping_as_truncated() {
+        let s = Swarm {
+            board: vec![SwarmPost { id: 1, from: "scout".into(), text: "x".repeat(100), ..Default::default() }],
+            ..Default::default()
+        };
+        let (posts, truncated) = board_page(&s, 0, 10, 10);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["text"].as_str().unwrap().chars().count(), 10);
+        assert!(truncated);
+        let (_, clean) = board_page(&s, 0, 10, 1000);
+        assert!(!clean);
     }
 
     #[test]

@@ -176,38 +176,115 @@ const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120)
 /// Compact JSON state writer that debounces large saves off async threads.
 #[derive(Clone)]
 pub struct JsonSaver {
+    inner: std::sync::Arc<SaverInner>,
+}
+
+struct SaverInner {
     path: PathBuf,
-    state: std::sync::Arc<std::sync::Mutex<SaverState>>,
+    state: std::sync::Mutex<SaverState>,
+    write_lock: std::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct SaverState {
-    pending: Option<Vec<u8>>,
+    pending: Option<(u64, Vec<u8>)>,
+    generation: u64,
     scheduled: bool,
+}
+
+impl SaverInner {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SaverState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Write under the write mutex only when no newer save superseded this generation.
+    fn write_if_current(&self, generation: u64, bytes: &[u8]) -> bool {
+        let _wl = self.lock_write();
+        if self.lock_state().generation != generation {
+            return false;
+        }
+        if let Err(e) = write_compact_bytes(&self.path, bytes) {
+            eprintln!("seimei: saving {}: {e}", self.path.display());
+        }
+        true
+    }
+
+    /// Take and write the pending snapshot while holding the write mutex; true when another pass should run.
+    fn debounced_step(&self) -> bool {
+        let _wl = self.lock_write();
+        let item = {
+            let mut st = self.lock_state();
+            match st.pending.take() {
+                Some(item) => item,
+                None => {
+                    st.scheduled = false;
+                    return false;
+                }
+            }
+        };
+        let (generation, bytes) = item;
+        if self.lock_state().generation == generation
+            && let Err(e) = write_compact_bytes(&self.path, &bytes)
+        {
+            eprintln!("seimei: saving {}: {e}", self.path.display());
+        }
+        true
+    }
+
+    /// Synchronously write any pending bytes while waiting for an in-flight write to finish.
+    fn flush(&self) {
+        let _wl = self.lock_write();
+        let item = {
+            let mut st = self.lock_state();
+            st.pending.take()
+        };
+        if let Some((generation, bytes)) = item
+            && self.lock_state().generation == generation
+            && let Err(e) = write_compact_bytes(&self.path, &bytes)
+        {
+            eprintln!("seimei: saving {}: {e}", self.path.display());
+        }
+    }
 }
 
 impl JsonSaver {
     pub fn new(path: &Path) -> JsonSaver {
-        JsonSaver { path: path.into(), state: std::sync::Arc::new(std::sync::Mutex::new(SaverState::default())) }
+        JsonSaver {
+            inner: std::sync::Arc::new(SaverInner {
+                path: path.into(),
+                state: std::sync::Mutex::new(SaverState::default()),
+                write_lock: std::sync::Mutex::new(()),
+            }),
+        }
     }
 
     pub fn save(&self, data: &impl Serialize) {
         let bytes = match serde_json::to_vec(data) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("seimei: saving {}: {e}", self.path.display());
+                eprintln!("seimei: saving {}: {e}", self.inner.path.display());
                 return;
             }
         };
         if bytes.len() <= SAVE_INLINE_MAX {
-            if let Err(e) = write_compact_bytes(&self.path, &bytes) {
-                eprintln!("seimei: saving {}: {e}", self.path.display());
-            }
+            let generation = {
+                let mut st = self.inner.lock_state();
+                st.generation = st.generation.wrapping_add(1);
+                st.pending = None;
+                st.generation
+            };
+            self.inner.write_if_current(generation, &bytes);
             return;
         }
         let start = {
-            let mut st = self.state.lock().unwrap();
-            st.pending = Some(bytes);
+            let mut st = self.inner.lock_state();
+            st.generation = st.generation.wrapping_add(1);
+            let generation = st.generation;
+            st.pending = Some((generation, bytes));
             if st.scheduled {
                 false
             } else {
@@ -218,28 +295,15 @@ impl JsonSaver {
         if !start {
             return;
         }
-        let (path, state) = (self.path.clone(), self.state.clone());
+        let inner = self.inner.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                debounced_writes(path, state, true).await;
+                debounced_writes(inner).await;
             });
         } else {
             std::thread::spawn(move || {
                 std::thread::sleep(SAVE_DEBOUNCE);
-                loop {
-                    let bytes = {
-                        let mut st = state.lock().unwrap();
-                        match st.pending.take() {
-                            Some(b) => b,
-                            None => {
-                                st.scheduled = false;
-                                break;
-                            }
-                        }
-                    };
-                    if let Err(e) = write_compact_bytes(&path, &bytes) {
-                        eprintln!("seimei: saving {}: {e}", path.display());
-                    }
+                while inner.debounced_step() {
                     std::thread::sleep(SAVE_DEBOUNCE);
                 }
             });
@@ -248,41 +312,28 @@ impl JsonSaver {
 
     /// Write any pending bytes now; inline saves were already persisted.
     pub fn flush(&self) {
-        let bytes = {
-            let mut st = self.state.lock().unwrap();
-            st.pending.take()
-        };
-        if let Some(bytes) = bytes
-            && let Err(e) = write_compact_bytes(&self.path, &bytes)
-        {
-            eprintln!("seimei: saving {}: {e}", self.path.display());
-        }
+        self.inner.flush();
     }
 }
 
-async fn debounced_writes(path: PathBuf, state: std::sync::Arc<std::sync::Mutex<SaverState>>, delay: bool) {
-    if delay {
-        tokio::time::sleep(SAVE_DEBOUNCE).await;
+impl Drop for JsonSaver {
+    fn drop(&mut self) {
+        self.inner.flush();
     }
+}
+
+async fn debounced_writes(inner: std::sync::Arc<SaverInner>) {
+    tokio::time::sleep(SAVE_DEBOUNCE).await;
     loop {
-        let bytes = {
-            let mut st = state.lock().unwrap();
-            match st.pending.take() {
-                Some(b) => b,
-                None => {
-                    st.scheduled = false;
-                    return;
-                }
+        let step = inner.clone();
+        match tokio::task::spawn_blocking(move || step.debounced_step()).await {
+            Ok(true) => tokio::time::sleep(SAVE_DEBOUNCE).await,
+            Ok(false) => return,
+            Err(_) => {
+                inner.lock_state().scheduled = false;
+                return;
             }
-        };
-        let p = path.clone();
-        let wrote = tokio::task::spawn_blocking(move || write_compact_bytes(&p, &bytes)).await;
-        match wrote {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("seimei: saving {}: {e}", path.display()),
-            Err(e) => eprintln!("seimei: saving {}: {e}", path.display()),
         }
-        tokio::time::sleep(SAVE_DEBOUNCE).await;
     }
 }
 
@@ -697,6 +748,40 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert!(ok, "debounced save landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn json_saver_small_inline_save_is_not_clobbered_by_stale_debounced_write() {
+        let dir = std::env::temp_dir().join(format!("seimei-saver-race-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let saver = JsonSaver::new(&path);
+        let big: Vec<String> = (0..2000).map(|i| format!("big-{i}")).collect();
+        saver.save(&big);
+        let small = serde_json::json!({"fresh": true});
+        saver.save(&small);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            serde_json::to_string(&small).unwrap(),
+            "stale debounced write must not overwrite the newer inline state"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_saver_flushes_pending_bytes_on_drop() {
+        let dir = std::env::temp_dir().join(format!("seimei-saver-drop-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let big: Vec<String> = (0..2000).map(|i| format!("drop-{i}")).collect();
+        let expected = serde_json::to_string(&big).unwrap();
+        {
+            let saver = JsonSaver::new(&path);
+            saver.save(&big);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -56,6 +56,8 @@ const IDLE_ROLLOVER_MIN: i64 = 110_000;
 const ROLLOVER_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum length of the 1-hop recap carried into the fresh session.
 const ROLLOVER_RECAP_MAX: usize = 2000;
+/// Content written to the `compacted` marker when the fresh session replaces a rolled-over one.
+const ROLLOVER_MARKER: &str = "rollover";
 
 /// Idle this long after a turn on a project thread: disconnect the subprocess cleanly while preserving its session.
 pub const THREAD_IDLE_DISCONNECT: Duration = Duration::from_secs(300);
@@ -1638,7 +1640,7 @@ impl Dispatcher {
             let _ = std::fs::create_dir_all(&self.state);
             self.clear_saved_session();
             let _ = std::fs::remove_file(self.state.join("recap.md"));
-            let _ = std::fs::write(self.state.join("compacted"), "");
+            let _ = std::fs::write(self.state.join("compacted"), ROLLOVER_MARKER);
             let _ = self.events.add(json!({
                 "type": "system",
                 "lane": "t",
@@ -2427,7 +2429,7 @@ impl Turns {
         }
         self.seed = true;
         self.compact_after_used = None;
-        let _ = std::fs::write(self.d.state.join("compacted"), "");
+        let _ = std::fs::write(self.d.state.join("compacted"), ROLLOVER_MARKER);
         let from = if handoff.exists() { "its handoff and notes" } else { "its notes" };
         let text = format!("A new session started: the last one could not be resumed, so it goes on from {from}.");
         let _ = self.events.add(json!({"type": "system", "text": text}));
@@ -3195,7 +3197,7 @@ impl Turns {
                 self.session.clear();
                 self.recap = None;
                 let _ = std::fs::remove_file(self.d.state.join("recap.md"));
-                let _ = std::fs::write(self.d.state.join("compacted"), "");
+                let _ = std::fs::write(self.d.state.join("compacted"), ROLLOVER_MARKER);
                 let _ = self.events.add(json!({
                     "type": "system",
                     "lane": "t",
@@ -3361,7 +3363,9 @@ impl Turns {
         let compacted = self.d.state.join("compacted");
         let recap_path = self.d.state.join("recap.md");
         if compacted.exists() {
+            let marker = std::fs::read_to_string(&compacted).unwrap_or_default();
             let _ = std::fs::remove_file(&compacted);
+            let rollover = rollover || marker.trim() == ROLLOVER_MARKER;
             self.fired_triggers.clear();
             let recap = self.recap.take().or_else(|| {
                 let s = std::fs::read_to_string(&recap_path).ok()?;
@@ -3378,7 +3382,11 @@ impl Turns {
                 &state,
                 recap.as_deref(),
                 chrono::Local::now().date_naive(),
-                crate::recall::BlockOpts { agy_hint, is_rollover: rollover, include_rules: !self.d.is_thread() },
+                crate::recall::BlockOpts {
+                    agy_hint,
+                    is_rollover: rollover,
+                    include_rules: !self.d.is_thread() || !rollover,
+                },
             );
             text = if text.is_empty() { back } else { format!("{back}\n\n{text}") };
             restored = true;
@@ -3507,7 +3515,7 @@ impl Turns {
         };
         self.d.clear_saved_session();
         self.session.clear();
-        let _ = std::fs::write(self.d.state.join("compacted"), "");
+        let _ = std::fs::write(self.d.state.join("compacted"), ROLLOVER_MARKER);
         self.notes.retain(|n| !n.starts_with("\0prompt\0"));
         if self.notes.is_empty() {
             self.notes_due = None;
@@ -4964,6 +4972,20 @@ mod tests {
         assert_eq!(interrupted, 1, "flush turn interrupted");
         assert!(sent.iter().any(|s| s.contains("Session rollover")), "{sent:?}");
         assert_eq!(t.after_rollover.len(), 1, "user message kept for the fresh session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rollover_marker_omits_core_rules_until_in_place_compaction() {
+        let (dir, _events, mut t) = test_turns("");
+        t.set(Some(true), Some(false));
+        std::fs::write(dir.join("compacted"), super::ROLLOVER_MARKER).unwrap();
+        let first = t.prepare_text("hello".into(), true, false, false);
+        assert!(!first.contains("## Core dispatcher rules"), "{first}");
+        assert!(!dir.join("compacted").exists());
+        std::fs::write(dir.join("compacted"), "").unwrap();
+        let second = t.prepare_text("again".into(), true, false, false);
+        assert!(second.contains("## Core dispatcher rules"), "{second}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

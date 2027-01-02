@@ -973,25 +973,35 @@ impl Tools {
                 let mut background = false;
                 if flag(&a["remove_worktree"]) {
                     let force = flag(&a["force"]);
-                    match tokio::time::timeout(std::time::Duration::from_secs(3), self.pool.remove_worktree(&w, force))
-                        .await
-                    {
-                        Ok(Ok(done)) => said += &format!(" {}.", upper_first(&done)),
-                        Ok(Err(e)) => return text(&format!("Not archived: {e}"), true),
+                    let pool = self.pool.clone();
+                    let w2 = w.clone();
+                    let mut handle = tokio::spawn(async move { pool.remove_worktree(&w2, force).await });
+                    match tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle).await {
+                        Ok(Ok(Ok(done))) => said += &format!(" {}.", upper_first(&done)),
+                        Ok(Ok(Err(e))) => return text(&format!("Not archived: {e}"), true),
+                        Ok(Err(join_err)) => {
+                            return text(&format!("Not archived: worktree removal task failed: {join_err}"), true);
+                        }
                         Err(_) => {
                             background = true;
                             let pool = self.pool.clone();
                             let w2 = w.clone();
                             tokio::spawn(async move {
-                                match pool.remove_worktree(&w2, force).await {
-                                    Ok(done) => {
+                                match handle.await {
+                                    Ok(Ok(done)) => {
                                         let _ = pool
                                             .events_for(w2.rec().owner_thread.as_deref())
                                             .add(json!({"type": "system", "text": format!("Archived {}: {done}.", w2.name())}));
                                     }
-                                    Err(e) => pool.tell(
+                                    Ok(Err(e)) => pool.tell(
                                         &w2.id,
                                         &format!("worktree removal failed: {e}"),
+                                        false,
+                                        Some(&format!("worktree:{}", w2.id)),
+                                    ),
+                                    Err(join_err) => pool.tell(
+                                        &w2.id,
+                                        &format!("worktree removal task failed: {join_err}"),
                                         false,
                                         Some(&format!("worktree:{}", w2.id)),
                                     ),
@@ -1174,16 +1184,23 @@ impl Tools {
                 }
                 let mut added: Vec<String> = vec![];
                 let results = self.pool.summon_swarm_batch(summons).await;
+                let mut failed: Vec<String> = vec![];
                 for (name, res) in names.into_iter().zip(results) {
                     match res {
                         Ok(w) => added.push(format!("{} ({})", w.name(), w.id)),
-                        Err(e) => {
-                            return text(
-                                &format!("Could not summon {name}: {e}. Added so far: {}.", added.join(", ")),
-                                true,
-                            );
-                        }
+                        Err(e) => failed.push(format!("{name}: {e}")),
                     }
+                }
+                if !failed.is_empty() {
+                    let succeeded = if added.is_empty() { "none".to_string() } else { added.join(", ") };
+                    return text(
+                        &format!(
+                            "Could not summon all members to swarm \"{}\". Succeeded: {succeeded}. Failed: {}.",
+                            s.title,
+                            failed.join("; ")
+                        ),
+                        true,
+                    );
                 }
                 text(&format!("Added to swarm \"{}\": {}.", s.title, added.join(", ")), false)
             }
@@ -1198,11 +1215,7 @@ impl Tools {
                         .all()
                         .iter()
                         .map(|s| {
-                            let mut row = if include_board {
-                                crate::swarm::row(s, &self.pool)
-                            } else {
-                                crate::swarm::row_summary(s, &self.pool)
-                            };
+                            let mut row = crate::swarm::row_summary(s, &self.pool);
                             if include_board {
                                 let (posts, truncated) = crate::swarm::board_page(s, since, limit, max_chars);
                                 row["board"] = json!(posts);
@@ -1214,11 +1227,7 @@ impl Tools {
                     return text(&json!({"swarms": rows}).to_string(), false);
                 }
                 let Some(s) = swarms.find(&key) else { return text(&format!("No swarm \"{key}\"."), true) };
-                let mut row = if include_board {
-                    crate::swarm::row(&s, &self.pool)
-                } else {
-                    crate::swarm::row_summary(&s, &self.pool)
-                };
+                let mut row = crate::swarm::row_summary(&s, &self.pool);
                 if include_board {
                     let (posts, truncated) = crate::swarm::board_page(&s, since, limit, max_chars);
                     row["board"] = json!(posts);

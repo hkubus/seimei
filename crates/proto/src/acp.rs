@@ -494,7 +494,7 @@ type DaemonSlot = Arc<tokio::sync::Mutex<Option<Arc<Daemon>>>>;
 
 struct PoolInner {
     slots: Mutex<HashMap<DaemonKey, DaemonSlot>>,
-    non_multiplex: Mutex<HashSet<DaemonKey>>,
+    non_multiplex: Mutex<HashSet<(PathBuf, Vec<String>)>>,
     idle: Option<Duration>,
     closing: AtomicBool,
     request_timeout: Duration,
@@ -507,11 +507,11 @@ impl PoolInner {
     }
 
     fn is_non_multiplex(&self, key: &DaemonKey) -> bool {
-        self.non_multiplex.lock().unwrap().contains(key)
+        self.non_multiplex.lock().unwrap().contains(&(key.program.clone(), key.args.clone()))
     }
 
     fn mark_non_multiplex(&self, key: &DaemonKey) {
-        self.non_multiplex.lock().unwrap().insert(key.clone());
+        self.non_multiplex.lock().unwrap().insert((key.program.clone(), key.args.clone()));
     }
 
     fn holds(&self, key: &DaemonKey, slot: &DaemonSlot) -> bool {
@@ -1898,6 +1898,24 @@ mod tests {
         assert!(is_discarded_replay(&other, &router));
         slot.discard_replay.store(false, Ordering::SeqCst);
         assert!(!is_discarded_replay(&line, &router));
+    }
+
+    #[test]
+    fn non_multiplex_cache_keys_by_program_and_args_not_cwd() {
+        let pool = Pool::new();
+        let base = DaemonKey {
+            cwd: PathBuf::from("/tmp/a"),
+            program: PathBuf::from("/bin/agent"),
+            args: vec!["acp".into()],
+            env: vec![],
+            env_remove: vec![],
+        };
+        let other = DaemonKey { cwd: PathBuf::from("/tmp/b"), env: vec![("X".into(), "1".into())], ..base.clone() };
+        pool.inner.mark_non_multiplex(&base);
+        assert!(pool.inner.is_non_multiplex(&other));
+        assert_eq!(pool.inner.non_multiplex.lock().unwrap().len(), 1);
+        let different_args = DaemonKey { args: vec!["acp".into(), "--extra".into()], ..base };
+        assert!(!pool.inner.is_non_multiplex(&different_args));
     }
 
     struct Quiet;

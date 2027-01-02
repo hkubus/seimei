@@ -126,6 +126,8 @@ const ARCHIVE_FIELD_KEEP: usize = 500;
 const DOING_FLASH_EVERY: Duration = Duration::from_millis(150);
 /// A summon returns its worker id after waiting this long for the first handshake; slower launches continue in the background.
 const LAUNCH_WAIT: Duration = Duration::from_secs(1);
+/// Minimum seconds between background cost refreshes triggered by swarm roll-ups.
+const COST_REFRESH_COOLDOWN: u64 = 30;
 /// Default context cap enforced at turn boundaries on Antigravity workers.
 const AGY_WORKER_CONTEXT_CAP: i64 = 280_000;
 /// Minimum additional token growth above the last compacted context required before re-compacting a worker.
@@ -1478,8 +1480,8 @@ impl Worker {
             swarm.title,
             from,
             post_id,
-            post_id.saturating_sub(1),
-            body
+            body,
+            post_id.saturating_sub(1)
         );
         let woken = crate::swarm::wake_idle(&swarm, &pool, &wake_names, &note).await;
         if wake_coordinator {
@@ -3383,6 +3385,12 @@ pub struct Pool {
     pub swarms: OnceLock<Arc<crate::swarm::Swarms>>,
     /// Debounced compact writer for workers.json.
     saver: JsonSaver,
+    /// Serializes snapshot-to-enqueue so an older list never overwrites a newer one.
+    save_serial: Mutex<()>,
+    /// Last time a background cost refresh was triggered, in unix seconds.
+    cost_refresh_at: AtomicU64,
+    /// Whether a background cost refresh is in flight.
+    cost_refreshing: AtomicBool,
     /// Last time doing updates flashed the worker list.
     doing_flash: Mutex<Option<std::time::Instant>>,
 }
@@ -3476,6 +3484,9 @@ impl Pool {
                 cost: OnceLock::new(),
                 swarms: OnceLock::new(),
                 saver: JsonSaver::new(&path),
+                save_serial: Mutex::new(()),
+                cost_refresh_at: AtomicU64::new(0),
+                cost_refreshing: AtomicBool::new(false),
                 doing_flash: Mutex::new(None),
             }
         });
@@ -3696,6 +3707,10 @@ impl Pool {
 
     /// seimei stops: every shikigami's process closes as after an idle spell (its transcript complete); records stay.
     pub async fn close_all(&self) {
+        self.flush_save();
+        if let Some(swarms) = self.swarms.get() {
+            swarms.flush();
+        }
         let closing: Vec<_> = self.all().into_iter().map(|w| tokio::spawn(async move { w.close().await })).collect();
         for c in closing {
             let _ = c.await;
@@ -3787,6 +3802,7 @@ impl Pool {
 
     /// Saves workers.json and flashes the workers list.
     pub fn changed_workers(&self) {
+        let _serial = self.save_serial.lock().unwrap();
         let at = now();
         let recs: Vec<Record> = self
             .all()
@@ -4108,6 +4124,7 @@ impl Pool {
 
     /// The cost and tokens of the sessions of these workers, for a swarm's roll-up.
     pub fn swarm_cost(&self, members: &[&str]) -> (f64, u64) {
+        self.refresh_cost_async();
         let Some(cost) = self.cost.get() else { return (0.0, 0) };
         let spend = cost.sessions(0.0, f64::INFINITY);
         let (mut usd, mut tokens) = (0.0, 0u64);
@@ -4119,6 +4136,32 @@ impl Pool {
             }
         }
         (usd, tokens)
+    }
+
+    /// Kick a throttled background cost scan so swarm roll-ups fill in without blocking snapshots.
+    pub(crate) fn refresh_cost_async(&self) {
+        let Some(cost) = self.cost.get().cloned() else { return };
+        let now_s = now() as u64;
+        let last = self.cost_refresh_at.load(Ordering::Relaxed);
+        if last > 0 && now_s.saturating_sub(last) < COST_REFRESH_COOLDOWN {
+            return;
+        }
+        if self.cost_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.cost_refresh_at.store(now_s.max(1), Ordering::Relaxed);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let me = self.me.clone();
+            rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || cost.refresh()).await;
+                if let Some(p) = me.upgrade() {
+                    p.cost_refreshing.store(false, Ordering::Release);
+                }
+            });
+        } else {
+            cost.refresh();
+            self.cost_refreshing.store(false, Ordering::Release);
+        }
     }
 
     fn flush(&self) {
@@ -4144,7 +4187,7 @@ impl Pool {
     }
 
     /// Registers a finished Antigravity worker in the warm LRU pool.
-    /// Unique-daemon/worktree workers count against 3 standalone processes; shared daemons and active swarms allow 24 sessions.
+    /// Distinct daemon processes (cwd/harness groups) are capped at 3; shared-daemon sessions are capped at 24.
     fn warm_register(&self, id: &str) {
         let mut evicted = vec![];
         {
@@ -4152,28 +4195,20 @@ impl Pool {
             pool.order.retain(|x| x != id);
             pool.order.push_back(id.to_string());
             loop {
-                let (mut standalone, mut expanded) = (0usize, 0usize);
+                let mut daemons: HashSet<(String, Option<String>)> = HashSet::new();
                 for wid in &pool.order {
-                    let (is_standalone, is_expanded) = self.warm_class(wid);
-                    if is_standalone {
-                        standalone += 1;
-                    } else if is_expanded {
-                        expanded += 1;
+                    if let Some(w) = self.get(wid) {
+                        let r = w.rec();
+                        daemons.insert((r.cwd.clone(), r.harness.clone()));
                     }
                 }
-                if standalone <= WARM_IDLE_CAP && expanded <= WARM_IDLE_SESSIONS_CAP {
+                if daemons.len() <= WARM_IDLE_CAP && pool.order.len() <= WARM_IDLE_SESSIONS_CAP {
                     break;
                 }
-                let over_standalone = standalone > WARM_IDLE_CAP;
-                let idx = pool.order.iter().position(|wid| {
-                    let (is_standalone, is_expanded) = self.warm_class(wid);
-                    if over_standalone { is_standalone } else { is_expanded }
-                });
-                let Some(idx) = idx else { break };
                 if pool.order.len() <= 1 {
                     break;
                 }
-                if let Some(old) = pool.order.remove(idx) {
+                if let Some(old) = pool.order.pop_front() {
                     evicted.push(old);
                 }
             }
@@ -4185,20 +4220,6 @@ impl Pool {
                 let _ = tx.send(Cmd::EvictIdle);
             }
         }
-    }
-
-    /// How a warm worker counts: standalone unique daemon (worktree) or shared/swarm session.
-    fn warm_class(&self, id: &str) -> (bool, bool) {
-        let Some(w) = self.get(id) else { return (false, true) };
-        let r = w.rec();
-        let worktree = r.worktree.as_ref().is_some_and(|t| !t.removed);
-        let active_swarm = r.swarm.as_deref().is_some_and(|sid| {
-            self.swarms
-                .get()
-                .and_then(|s| s.status(sid))
-                .is_some_and(|status| status == "running" || status == "paused")
-        });
-        if active_swarm || !worktree { (false, true) } else { (true, false) }
     }
 
     fn warm_remove(&self, id: &str) {
@@ -4854,9 +4875,15 @@ impl Pool {
                 let pool = me.clone();
                 let w3 = w.clone();
                 tokio::spawn(async move {
-                    if let Ok(Err(e)) = handle.await {
-                        pool.fail_summon_launch(&w3, e, ctx).await;
-                    }
+                    let e = match handle.await {
+                        Ok(Ok(())) => return,
+                        Ok(Err(e)) => e,
+                        Err(join_err) => format!("its launch task failed: {join_err}"),
+                    };
+                    pool.fail_summon_launch(&w3, e.clone(), ctx).await;
+                    let rec = w3.rec();
+                    let line = format!("shikigami {} ({}) failed to start: {}", rec.name, w3.id, chars(&e, 1000));
+                    pool.notify_for(rec.owner_thread.as_deref(), &line, true, Some(&format!("report:{}", w3.id)));
                 });
                 Ok(w)
             }
@@ -4932,28 +4959,41 @@ impl Pool {
         }
         let mut slots: Vec<Option<PreparedSummon>> = preps.into_iter().map(Some).collect();
         let mut ws: Vec<Option<Arc<Worker>>> = (0..n).map(|_| None).collect();
+        let mut task_ids: Vec<Option<String>> = (0..n).map(|_| None).collect();
+        let mut touched: Vec<bool> = (0..n).map(|_| false).collect();
+        let mut added_swarms: Vec<(String, Vec<String>)> = vec![];
         for i in 0..n {
             let prep = slots[i].as_ref().expect("prepared");
             match self.add_worker(prep.rec.clone()) {
                 Ok(w) => ws[i] = Some(w),
                 Err(e) => {
-                    for slot in ws.iter_mut().take(i) {
-                        if let Some(w) = slot.take() {
-                            self.remove_worker(&w);
-                        }
-                    }
-                    for p in slots.iter_mut().filter_map(Option::take) {
-                        if p.created_new_wt
-                            && let Some(wt) = &p.tree
-                        {
-                            let _ = worktree::remove(wt, true).await;
-                        }
-                    }
+                    self.rollback_swarm_batch(&slots, &mut ws, &mut task_ids, &touched, &added_swarms).await;
                     return batch_error(i, e);
                 }
             }
         }
-        let mut members_by_swarm: BTreeMap<String, Vec<(usize, crate::swarm::SwarmMember)>> = BTreeMap::new();
+        for i in 0..n {
+            let prep = slots[i].as_ref().expect("prepared");
+            let w = ws[i].as_ref().expect("worker").clone();
+            let (was_touched, newly_linked) = self.link_peers(&w, &prep.peer_ids, prep.replacing_peer_id.as_deref());
+            touched[i] = was_touched;
+            if let Err(e) = if prep.ephemeral {
+                Ok(())
+            } else {
+                self.file(&w, &prep.board_title, prep.project.as_deref(), prep.link.as_deref())
+            } {
+                self.rollback_swarm_batch(&slots, &mut ws, &mut task_ids, &touched, &added_swarms).await;
+                return batch_error(i, e);
+            }
+            task_ids[i] = self.board.lock().unwrap().current(&w.id).map(|t| t.id.clone());
+            for peer in &newly_linked {
+                self.warm_remove(&peer.id);
+                if !ACTIVE.contains(&peer.state().as_str()) {
+                    peer.evict_idle().await;
+                }
+            }
+        }
+        let mut members_by_swarm: BTreeMap<String, Vec<crate::swarm::SwarmMember>> = BTreeMap::new();
         for i in 0..n {
             let prep = slots[i].as_ref().expect("prepared");
             if let (Some(mut member), Some(sid)) = (prep.swarm_member.clone(), prep.rec.swarm.clone()) {
@@ -4962,52 +5002,28 @@ impl Pool {
                 if member.name.is_empty() {
                     member.name = w.name();
                 }
-                members_by_swarm.entry(sid).or_default().push((i, member));
+                members_by_swarm.entry(sid).or_default().push(member);
             }
         }
         for (sid, members) in members_by_swarm {
             let Some(swarms) = self.swarms.get() else { continue };
-            let idx = members.first().map_or(0, |(i, _)| *i);
-            if let Err(e) = swarms.add_members(&sid, members.into_iter().map(|(_, m)| m)) {
-                for w in ws.iter_mut().filter_map(Option::take) {
-                    self.remove_worker(&w);
-                }
-                for p in slots.iter_mut().filter_map(Option::take) {
-                    if p.created_new_wt
-                        && let Some(wt) = &p.tree
-                    {
-                        let _ = worktree::remove(wt, true).await;
-                    }
-                }
-                return batch_error(idx, e);
+            let idx =
+                members.first().and_then(|m| ws.iter().position(|w| w.as_ref().is_some_and(|w| w.id == m.worker_id)));
+            let ids: Vec<String> = members.iter().map(|m| m.worker_id.clone()).collect();
+            if let Err(e) = swarms.add_members(&sid, members) {
+                self.rollback_swarm_batch(&slots, &mut ws, &mut task_ids, &touched, &added_swarms).await;
+                return batch_error(idx.unwrap_or(0), e);
             }
+            added_swarms.push((sid, ids));
         }
         let mut regs: Vec<RegisteredSummon> = Vec::with_capacity(n);
         for i in 0..n {
             let prep = slots[i].take().expect("prepared");
-            let w = ws[i].as_ref().expect("worker").clone();
-            let (touched, newly_linked) = self.link_peers(&w, &prep.peer_ids, prep.replacing_peer_id.as_deref());
-            if let Err(e) = if prep.ephemeral {
-                Ok(())
-            } else {
-                self.file(&w, &prep.board_title, prep.project.as_deref(), prep.link.as_deref())
-            } {
-                self.rollback_peers(&w, &prep.peer_ids, prep.replacing_peer_id.as_deref(), false);
-                for w in ws.iter_mut().filter_map(Option::take) {
-                    self.remove_worker(&w);
-                }
-                return batch_error(i, e);
-            }
+            let w = ws[i].take().expect("worker");
             if let (Some(sid), Some(swarms)) = (prep.rec.swarm.as_deref(), self.swarms.get())
                 && let Some(title) = swarms.title(sid)
             {
                 self.board.lock().unwrap().tag_current(&w.id, sid, &title);
-            }
-            for peer in &newly_linked {
-                self.warm_remove(&peer.id);
-                if !ACTIVE.contains(&peer.state().as_str()) {
-                    peer.evict_idle().await;
-                }
             }
             regs.push(RegisteredSummon {
                 w,
@@ -5016,7 +5032,7 @@ impl Pool {
                 replacing_peer_id: prep.replacing_peer_id,
                 created_new_wt: prep.created_new_wt,
                 tree: prep.tree,
-                touched_peers: touched,
+                touched_peers: touched[i],
             });
         }
         self.changed_workers();
@@ -5027,6 +5043,47 @@ impl Pool {
             .await;
         results.sort_by_key(|(i, _)| *i);
         results.into_iter().map(|(_, r)| r).collect()
+    }
+
+    async fn rollback_swarm_batch(
+        &self,
+        slots: &[Option<PreparedSummon>],
+        ws: &mut [Option<Arc<Worker>>],
+        task_ids: &mut [Option<String>],
+        touched: &[bool],
+        added_swarms: &[(String, Vec<String>)],
+    ) {
+        if let Some(swarms) = self.swarms.get() {
+            for (sid, ids) in added_swarms {
+                swarms.remove_members(sid, ids);
+            }
+        }
+        for (i, slot) in ws.iter_mut().enumerate() {
+            let prep = slots.get(i).and_then(|p| p.as_ref());
+            if let Some(w) = slot.take() {
+                if touched.get(i).copied().unwrap_or(false)
+                    && let Some(p) = prep
+                {
+                    self.rollback_peers(&w, &p.peer_ids, p.replacing_peer_id.as_deref(), false);
+                }
+                if let Some(p) = prep
+                    && p.created_new_wt
+                    && let Some(wt) = &p.tree
+                {
+                    let _ = worktree::remove(wt, true).await;
+                }
+                self.remove_worker(&w);
+            } else if let Some(p) = prep
+                && p.created_new_wt
+                && let Some(wt) = &p.tree
+            {
+                let _ = worktree::remove(wt, true).await;
+            }
+            if let Some(tid) = task_ids.get_mut(i).and_then(|t| t.take()) {
+                let _ = self.board.lock().unwrap().remove(&tid);
+            }
+        }
+        self.changed_workers();
     }
 
     /// Its card in the conversation: how it starts out. A swarm member gets none: the swarm's row shows it.
@@ -6960,7 +7017,7 @@ mod tests {
     }
 
     #[test]
-    fn brief_of_skips_claude_transcript_for_acp_workers() {
+    fn brief_of_skips_default_harness_transcript_for_acp_workers() {
         let dir = std::env::temp_dir().join(format!("seimei-brief-{}", uuid4()));
         std::fs::create_dir_all(dir.join("proj")).unwrap();
         let rec = Record {
@@ -6969,7 +7026,7 @@ mod tests {
             cwd: dir.join("proj").display().to_string(),
             harness: Some("acp:fake".into()),
             started: true,
-            session_id: "not-a-claude-session".into(),
+            session_id: "not-a-default-session".into(),
             last_context: Some(37),
             ..Record::default()
         };
@@ -7018,7 +7075,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_pool_caps_worktree_processes_but_allows_shared_and_swarm_sessions() {
+    fn warm_pool_caps_distinct_daemons_and_shared_sessions() {
         let records: Vec<Value> = (0..6)
             .map(|i| {
                 json!({
@@ -7086,7 +7143,35 @@ mod tests {
         for i in 0..6 {
             pool.warm_register(&format!("m{i}"));
         }
-        assert_eq!(pool.warm_idle.lock().unwrap().order.len(), 6);
+        assert_eq!(pool.warm_idle.lock().unwrap().order.len(), WARM_IDLE_CAP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn swarm_batch_rolls_back_workers_and_tasks_on_registration_failure() {
+        let (dir, pool, events) = test_pool(json!([]));
+        let swarms = crate::swarm::Swarms::open(&dir.join("swarms.json"), events);
+        swarms.set_pool(&pool);
+        let _ = pool.swarms.set(swarms);
+        let summon = Summon {
+            name: "ghost".into(),
+            task: "do work".into(),
+            cwd: dir.display().to_string(),
+            context: "256k".into(),
+            swarm: Some("missing".into()),
+            swarm_member: Some(crate::swarm::SwarmMember {
+                name: "ghost".into(),
+                role: "build".into(),
+                workspace: "inherit".into(),
+                ..Default::default()
+            }),
+            ..Summon::default()
+        };
+        let results = pool.summon_swarm_batch(vec![summon]).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_err(), "{:?}", results[0].as_ref().err());
+        assert!(pool.find("ghost").is_none(), "failed batch worker is removed");
+        assert_eq!(pool.board.lock().unwrap().tasks().len(), 0, "filed board task is rolled back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
