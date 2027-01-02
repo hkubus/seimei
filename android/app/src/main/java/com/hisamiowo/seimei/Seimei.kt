@@ -217,6 +217,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     private var backgroundSince = 0L
     private var jumpingToHit = false
     private var lastWorkersSig = Long.MIN_VALUE
+    private var workersDirty = false
     private val inFlightImages = ConcurrentHashMap<String, Deferred<ImageBitmap?>>()
     private val images = object : LruCache<String, ImageBitmap>(IMAGE_CACHE_KIB) {
         override fun sizeOf(key: String, value: ImageBitmap): Int =
@@ -269,7 +270,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override val isReady get() = phase == Phase.Ready
     override val clientName = "phone"
     override val policy = StreamPolicy(maxChatEvents = Store.CHAT_KEEP * 4)
-    override val allowChatTrim: Boolean get() = !jumpingToHit && !loadingOlder && (laneSpot["${activeThreadId ?: "main"}:$lane"]?.third != false)
+    override val allowChatTrim: Boolean get() =
+        !jumpingToHit && !loadingOlder && goto == null && (laneSpot["${activeThreadId ?: "main"}:$lane"]?.third != false)
     override val hasNetwork get() = networkOk
 
     fun onFollowChanged(follow: Boolean) {
@@ -320,22 +322,27 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         hasOlder = firstId > 1
     }
     override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
-    private fun workersSig(list: List<JSONObject>): Long {
-        var h = list.size.toLong()
+    private val agentsVisible get() = tab == "agents" && page == null && swarmOpen == null && foreground
+
+    private fun workersSig(list: List<JSONObject>, total: Int): Long {
+        var h = list.size.toLong() * 31L + total.toLong()
         for (w in list) {
             h = h * 31L + w.str("id").hashCode().toLong()
             h = h * 31L + if (w.optBoolean("archived")) 1L else 0L
+            h = h * 31L + w.str("state").hashCode().toLong()
+            h = h * 31L + w.optDouble("updated", 0.0).toBits()
         }
         return h
     }
 
+    private fun refreshAllIfNeeded() {
+        if (agentsVisible && (allWorkers == null || workersDirty)) refreshAll()
+    }
+
     override fun onWorkersTaken() {
-        val sig = workersSig(workers)
-        val changed = sig != lastWorkersSig
-        lastWorkersSig = sig
-        if (tab == "agents" && page == null && swarmOpen == null && foreground && (allWorkers == null || changed)) {
-            refreshAll()
-        }
+        val sig = workersSig(workers, workersTotal)
+        if (sig != lastWorkersSig) workersDirty = true
+        refreshAllIfNeeded()
     }
     override fun onThreadsTaken(moved: Boolean) { if (drawerArchivedThreadsOpen && moved) loadThreads() }
     override fun onThreadViewed(pg: Page) = seenThreadSoon(pg.id, pg.last)
@@ -344,7 +351,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         if (System.currentTimeMillis() / 1000.0 - ev.optDouble("t", 0.0) < 60) spoken(ev)?.let { said = it }
         if (lastId > 0) seenThreadSoon(tid, lastId)
     }
-    override fun onPageClosed() { if (tab == "chat" && activeThreadId == null) unread = 0; presence() }
+    override fun onPageClosed() {
+        if (tab == "chat" && activeThreadId == null) unread = 0
+        presence()
+        refreshAllIfNeeded()
+    }
 
     override fun onConnectStart(scope: CoroutineScope, began: Long): Job {
         awaySince = null
@@ -406,7 +417,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             } catch (e: IOException) {
                 serverError = "Can't reach ${a.shown}."
             } finally {
-                probe.close()
+                withContext(NonCancellable + Dispatchers.IO) { probe.close() }
                 authBusy = false
             }
         }
@@ -430,8 +441,9 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         authError = null
         viewModelScope.launch {
             val prev = api
+            // Close the previous disk cache on IO before opening a new Cache on the same directory.
+            withContext(NonCancellable + Dispatchers.IO) { prev.close() }
             api = Api(server, getApplication<Application>().cacheDir)
-            prev.close()
             try {
                 val guard = keyGuard(activity)
                 forgetConversations()
@@ -608,13 +620,22 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         forgetConversations()
     }
 
+    private fun cancelInFlightImages() {
+        val pending = inFlightImages.values.toList()
+        inFlightImages.clear()
+        for (d in pending) d.cancel()
+    }
+
     /** No copies of conversations stay on a phone that is not paired (or pairs with another server). */
     private fun forgetConversations() {
         firstId = 0
         hasOlder = false
         board = null
+        allWorkers = null
+        workersDirty = false
+        lastWorkersSig = Long.MIN_VALUE
         images.evictAll()
-        inFlightImages.clear()
+        cancelInFlightImages()
         clearMarkdownCache()
         clearMediaCache()
         resetChatState()
@@ -632,7 +653,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         loggedOut = byHand
         clearLive()
         images.evictAll()
-        inFlightImages.clear()
+        cancelInFlightImages()
         clearMarkdownCache()
         clearMediaCache()
         stream?.cancel()
@@ -737,6 +758,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         connect()
         wakePage()
         sendSeed()
+        refreshAllIfNeeded()
     }
 
     fun onStop() {
@@ -909,11 +931,19 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         val now = System.currentTimeMillis()
         if (!force && now - allFetched < 2000) return
         allFetched = now
+        val sig = workersSig(workers, workersTotal)
+        workersDirty = false
+        lastWorkersSig = sig
         launchIo {
-            val all = api.get("api/workers").getJSONArray("workers").objects()
-            allWorkers = all
-            val gone = all.filter { it.optBoolean("archived") }.map { Store.pageKey("worker", it.str("id")) }
-            withContext(Dispatchers.IO) { gone.forEach(store::drop) }
+            try {
+                val all = api.get("api/workers").getJSONArray("workers").objects()
+                allWorkers = all
+                val gone = all.filter { it.optBoolean("archived") }.map { Store.pageKey("worker", it.str("id")) }
+                withContext(Dispatchers.IO) { gone.forEach(store::drop) }
+            } catch (e: IOException) {
+                workersDirty = true
+                throw e
+            }
         }
     }
 
@@ -937,6 +967,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     fun closeSwarm() {
         swarmOpen = null
         presence()
+        refreshAllIfNeeded()
     }
 
     // A swarm id in a REST path, URL-encoded like the web page does (encodeURIComponent).
@@ -2132,7 +2163,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                             }
                         }.asImageBitmap()
                     }
-                    if (!full) images.put(key, bmp)
+                    if (!full) {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (phase == Phase.Ready) images.put(key, bmp)
+                        }
+                    }
                     bmp
                 } catch (e: CancellationException) {
                     throw e
@@ -2340,8 +2375,9 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override fun onCleared() {
         stopNetworkWatch()
         getApplication<Application>().unregisterComponentCallbacks(memoryTrim)
-        inFlightImages.clear()
-        api.close()
+        cancelInFlightImages()
+        val closing = api
+        CoroutineScope(Dispatchers.IO).launch { closing.close() }
         super.onCleared()
     }
 

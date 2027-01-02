@@ -160,6 +160,20 @@ private fun memberOrder(state: String): Int = when (state) {
     else -> 3
 }
 
+private fun mergedWorkers(live: List<JSONObject>, all: List<JSONObject>?): List<JSONObject> {
+    if (all == null) return live
+    val byId = LinkedHashMap<String, JSONObject>(live.size + all.size)
+    for (w in live) {
+        val id = w.str("id")
+        if (id.isNotEmpty()) byId[id] = w
+    }
+    for (w in all) {
+        val id = w.str("id")
+        if (id.isNotEmpty() && id !in byId) byId[id] = w
+    }
+    return byId.values.toList()
+}
+
 // ---------- the list ----------
 
 @Composable
@@ -187,7 +201,7 @@ fun AgentsTab(vm: Seimei) {
     }
     // One given to the user (released) is with their sessions now.
     val done = remember(vm.allWorkers, vm.workers) {
-        (vm.allWorkers ?: vm.workers).filter {
+        mergedWorkers(vm.workers, vm.allWorkers).filter {
             it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" &&
                 it.swarmId() == null && it.str("owner_thread").isEmpty()
         }
@@ -195,15 +209,7 @@ fun AgentsTab(vm: Seimei) {
             .map(::fromWorker)
     }
     val threadGroups = remember(vm.workers, vm.allWorkers, vm.threads, vm.allThreads) {
-        val byId = linkedMapOf<String, JSONObject>()
-        for (w in vm.workers) {
-            val id = w.str("id")
-            if (id.isNotEmpty()) byId[id] = w
-        }
-        for (w in vm.allWorkers.orEmpty()) {
-            val id = w.str("id")
-            if (id.isNotEmpty() && id !in byId) byId[id] = w
-        }
+        val merged = mergedWorkers(vm.workers, vm.allWorkers)
         val threadNames = buildMap {
             for (t in vm.allThreads.orEmpty()) {
                 val id = t.str("id")
@@ -227,7 +233,7 @@ fun AgentsTab(vm: Seimei) {
             }
         }
         val grouped = linkedMapOf<String, MutableList<JSONObject>>()
-        for (w in byId.values) {
+        for (w in merged) {
             if (w.optBoolean("archived") || w.str("state") == "released" || w.swarmId() != null) continue
             val tid = w.str("owner_thread")
             if (tid.isEmpty()) continue
@@ -390,7 +396,7 @@ private fun ThreadGroupHeader(group: ThreadWorkerGroup, open: Boolean, onToggle:
 // ---------- the archive: hidden from the list, never stopped or deleted ----------
 
 fun archivedAgents(vm: Seimei): List<Agent> =
-    ((vm.allWorkers ?: vm.workers).filter { it.optBoolean("archived") && it.str("state") !in ACTIVE && it.str("state") != "released" && it.swarmId() == null }.map(::fromWorker) +
+    (mergedWorkers(vm.workers, vm.allWorkers).filter { it.optBoolean("archived") && it.str("state") !in ACTIVE && it.str("state") != "released" && it.swarmId() == null }.map(::fromWorker) +
         vm.sessions.filter { it.optBoolean("archived") }.map { fromSession(it, vm.seen) }).sortedByDescending { it.since }
 
 /** The text a search match shows in, and where the match sits: the line, else the task or project around it. */

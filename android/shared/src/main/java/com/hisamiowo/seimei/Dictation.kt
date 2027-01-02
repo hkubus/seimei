@@ -366,9 +366,9 @@ class Dictation(val host: Host) {
                 } finally {
                     try { rec.stop() } catch (e: IllegalStateException) {}
                     rec.release()
-                    try { voiceOut?.close() } catch (_: IOException) {}
+                    try { voiceOut?.close() } catch (_: IOException) { writeFailed = true }
                     if (voiceFile != null) {
-                        if (!r.dropped && !writeFailed && voiceBytes >= RATE * 2 / 5) {
+                        if (isActive && !r.dropped && !writeFailed && voiceBytes >= RATE * 2 / 5) {
                             try {
                                 RandomAccessFile(voiceFile, "rw").use { raf ->
                                     raf.seek(0)

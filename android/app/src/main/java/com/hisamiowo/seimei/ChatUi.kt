@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.material3.FilledTonalButton
@@ -151,19 +150,24 @@ fun ChatTab(vm: Seimei, lane: String) {
     val traj = lane == "t"
     val rows = (if (traj) vm.trail else vm.items).asReversed()
     val scope = rememberCoroutineScope()
+    // Each lane comes back where it was left per thread; at its newest row if the reader was following then.
+    val spotKey = "${vm.activeThreadId ?: "main"}:$lane"
     // Rows added below keep the first visible row in place, so after a burst the first visible index says nothing about the reader.
     // Whether they follow the end is judged only while the list scrolls (their finger, or a jump to the end).
-    var follow by remember { mutableStateOf(true) }
-    LaunchedEffect(state) {
+    var follow by remember(spotKey) { mutableStateOf(vm.laneSpot[spotKey]?.third ?: true) }
+    var spotReady by remember(spotKey) { mutableStateOf(false) }
+    LaunchedEffect(state, spotKey) {
         snapshotFlow { Triple(state.isScrollInProgress, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset) }
-            .collect { (moving, i, off) -> if (moving || (i == 0 && off == 0)) follow = i == 0 && off < 160 }
+            .collect { (moving, i, off) ->
+                if (moving || (spotReady && vm.goto == null && i == 0 && off == 0)) follow = i == 0 && off < 160
+            }
     }
     val newest = rows.firstOrNull()
     val liveHere by remember(lane) { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == lane } }
     val livePos = if (liveHere && !traj) vm.liveInsertIndex(lane) else -1
     val liveSplit = if (liveHere && livePos >= 0) livePos.coerceIn(0, rows.size) else -1
-    LaunchedEffect(rows.size, newest?.key, liveHere, vm.busy) {
-        if (vm.focus != null) return@LaunchedEffect
+    LaunchedEffect(rows.size, newest?.key, liveHere, vm.busy, spotKey) {
+        if (vm.focus != null || vm.goto != null) return@LaunchedEffect
         // A card waiting for the user's OK always comes into view.
         if (follow || (newest is Item.Approval && newest.outcome == null)) {
             state.scrollToItem(0)
@@ -199,26 +203,34 @@ fun ChatTab(vm: Seimei, lane: String) {
         // Only the lane on screen takes it (the one sliding out doesn't)
         if (lane != vm.lane) return@LaunchedEffect
         val key = vm.goto ?: return@LaunchedEffect
-        vm.goto = null
         val i = rows.indexOfFirst { it.key == key }
-        if (i < 0) return@LaunchedEffect
+        if (i < 0) {
+            vm.goto = null
+            spotReady = true
+            return@LaunchedEffect
+        }
+        val target = rowIndex(i)
+        spotReady = false
         follow = false
-        state.scrollToItem(rowIndex(i), -200)
+        vm.laneSpot[spotKey] = Triple(target, -200, false)
+        vm.goto = null
+        state.scrollToItem(target, -200)
+        spotReady = true
         flashing = key
         delay(1400)
         flashing = null
     }
-    // Each lane comes back where it was left per thread; at its newest row if the reader was following then.
-    val spotKey = "${vm.activeThreadId ?: "main"}:$lane"
     LaunchedEffect(spotKey) {
-        if (vm.goto != null) return@LaunchedEffect
-        val spot = vm.laneSpot[spotKey]
-        if (spot == null || spot.third) {
-            state.scrollToItem(0)
-            follow = true
-        } else {
-            state.scrollToItem(spot.first, spot.second)
-            follow = false
+        if (vm.goto == null) {
+            val spot = vm.laneSpot[spotKey]
+            if (spot == null || spot.third) {
+                follow = true
+                state.scrollToItem(0)
+            } else {
+                follow = false
+                state.scrollToItem(spot.first, spot.second)
+            }
+            spotReady = true
         }
     }
     // Going away brings the reader to the end, where the away block says so (as the web does)
@@ -232,8 +244,8 @@ fun ChatTab(vm: Seimei, lane: String) {
     DisposableEffect(spotKey) { onDispose { vm.laneSpot[spotKey] = Triple(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, follow) } }
     LaunchedEffect(state) { snapshotFlow { state.canScrollBackward }.collect { vm.lifted = it } }
     // Rows that came in since the reader left the end (including hoisted late replies): the jump button counts them
-    var leftMaxId by remember { mutableStateOf<Long?>(null) }
-    LaunchedEffect(follow) { leftMaxId = if (follow) null else maxEventId(rows) }
+    var leftMaxId by remember(spotKey) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(follow, spotKey) { leftMaxId = if (follow) null else maxEventId(rows) }
     val missed = leftMaxId?.let { missedSince(rows, it) } ?: 0
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
@@ -1360,16 +1372,21 @@ fun Clipped(key: String, shape: Shape, bg: Color, content: @Composable () -> Uni
     val cs = MaterialTheme.colorScheme
     var open by rememberSaveable(key) { mutableStateOf(false) }
     val fade = remember(bg) { Brush.verticalGradient(listOf(Color.Transparent, bg)) }
-    val clipH = remember { IntArray(1) }
+    val overflows = remember { BooleanArray(1) }
     Layout(
         content = {
-            Box(
-                Modifier.fillMaxWidth().drawWithContent {
-                    clipRect(right = size.width, bottom = clipH[0].toFloat()) {
-                        this@drawWithContent.drawContent()
-                    }
-                },
-            ) { content() }
+            // Bounded clipToBounds container clips both drawing and pointer hit-testing to bodyH.
+            Layout(
+                content = { Box(Modifier.fillMaxWidth()) { content() } },
+                modifier = Modifier.fillMaxWidth().clipToBounds(),
+            ) { sub, c ->
+                val maxPx = 200.dp.roundToPx()
+                val p = sub[0].measure(c.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+                overflows[0] = p.height > maxPx
+                val bodyH = if (open) p.height else minOf(p.height, maxPx)
+                val w = if (c.hasBoundedWidth) c.maxWidth else p.width
+                layout(w, bodyH) { p.placeRelative(0, 0) }
+            }
             Box(Modifier.fillMaxWidth().height(28.dp).background(fade))
             Box(Modifier.fillMaxWidth().background(bg)) {
                 Text(
@@ -1391,16 +1408,14 @@ fun Clipped(key: String, shape: Shape, bg: Color, content: @Composable () -> Uni
             .background(bg)
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 14.dp),
     ) { measurables, constraints ->
-        val maxPx = 200.dp.roundToPx()
         val contentP = measurables[0].measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
-        val overflows = contentP.height > maxPx
-        val bodyH = if (open) contentP.height else minOf(contentP.height, maxPx)
-        clipH[0] = bodyH
+        val bodyH = contentP.height
+        val ov = overflows[0]
         val w = if (constraints.hasBoundedWidth) constraints.maxWidth else contentP.width
-        val fadeP = if (!open && overflows) {
+        val fadeP = if (!open && ov) {
             measurables[1].measure(Constraints.fixed(w, 28.dp.roundToPx()))
         } else null
-        val btnP = if (open || overflows) {
+        val btnP = if (open || ov) {
             measurables[2].measure(Constraints(minWidth = 0, maxWidth = w, minHeight = 0, maxHeight = Constraints.Infinity))
         } else null
         val totalH = bodyH + (btnP?.height ?: 0)

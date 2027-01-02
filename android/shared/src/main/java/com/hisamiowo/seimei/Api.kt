@@ -239,7 +239,7 @@ class Api(server: String, mediaCacheDir: File? = null) {
         runCatching { mediaCache?.evictAll() }
     }
 
-    /** Releases OkHttp pools, threads, and disk cache when this Api instance is replaced or cleared. */
+    /** Releases OkHttp pools, threads, and disk cache; call on IO when a media cache is attached. */
     fun close() {
         current?.cancel()
         client.dispatcher.executorService.shutdown()

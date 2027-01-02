@@ -299,6 +299,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var trail by mutableStateOf<List<Item>>(emptyList()); protected set
     var waiting by mutableStateOf(0); protected set
     var workers by mutableStateOf<List<JSONObject>>(emptyList()); protected set
+    protected var workersTotal = -1
     var sessions by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     /** The first workers or sessions snapshot arrived: empty lists before it are still loading, not definitive. */
     var rosterLoaded by mutableStateOf(false); protected set
@@ -609,7 +610,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         r.optJSONObject("state")?.let { st ->
             if (activeThreadId == null) setState(st) else applyStateToCache(st, mainCache)
         }
-        takeWorkers(r.optJSONArray("workers").objects())
+        takeWorkers(r.optJSONArray("workers").objects(), r.optInt("workers_total", -1))
         r.optJSONObject("threads")?.let(::takeThreads)
         // The history bootstrap carries the swarms too, so a restart shows them before any mutation.
         r.optJSONArray("swarms")?.let { takeSwarms(it.objects()) }
@@ -722,6 +723,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         events = ArrayList()
         pending.clear()
         lastId = 0
+        workersTotal = -1
         onChatReset()
         rebuild()
     }
@@ -1015,7 +1017,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     }
                 }
             }
-            "workers" -> takeWorkers(ev.optJSONArray("list").objects())
+            "workers" -> takeWorkers(ev.optJSONArray("list").objects(), ev.optInt("total", -1))
             "sessions" -> takeSessions(ev.optJSONArray("list").objects())
             "w" -> {
                 val wid = ev.str("worker")
@@ -1046,8 +1048,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     // ---------- workers, sessions, threads and agent pages ----------
 
-    private fun takeWorkers(list: List<JSONObject>) {
+    private fun takeWorkers(list: List<JSONObject>, total: Int = -1) {
         workers = list
+        if (total >= 0) workersTotal = total
         rosterLoaded = true
         page?.takeIf { it.kind == "worker" }?.let { pg ->
             list.firstOrNull { it.str("id") == pg.id }?.let {
