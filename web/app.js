@@ -699,7 +699,7 @@ function suspendStream() {
 // A phone pauses a background tab and its stream drops; that is not the server sleeping.
 // Losses while hidden or during a quiet reconnect only count once that reconnect fails.
 function lost() {
-  clearSseQueue();
+  flushSse();
   clearWatchdog();
   if (S.online && !document.hidden && Date.now() > quietUntil) S.awaySince = Date.now();
   S.online = false;
@@ -736,7 +736,7 @@ function connect() {
   resetWatchdog();
   es.onopen = () => {
     if (gen !== connGen) return;
-    clearSseQueue();
+    flushSse();
     replayingReset = false;
     catchingUp = true;
     retryDelay = 2000;

@@ -1296,7 +1296,8 @@ function trimPageDom() {
   while (cur) {
     const next = cur.nextElementSibling;
     const id = cur.dataset?.id || '';
-    if (id && !keepIds.has(id)) {
+    const keep = cur.classList.contains('asking') || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+    if (id && !keepIds.has(id) && !keep) {
       unobserveClips(cur);
       unobserveCharts(cur);
       releaseMedia(cur);
