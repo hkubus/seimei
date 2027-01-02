@@ -1,6 +1,6 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
 import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, plural, scrollToBottom, cancelScrollToBottom } from './util.js';
-import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive, finalizeLive } from './chat.js';
+import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive, finalizeLive, releaseMedia } from './chat.js';
 import { sentDictated } from './mic.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
@@ -1180,7 +1180,7 @@ function openPageMsgMenu(msg) {
 const PAGE_STREAM_FLUSH_MS = 50;
 
 function blankPageLive() {
-  return { node: null, text: '', frozenAt: 0, frozenNodes: 0, consumed: 0, openCode: null, raf: 0, timer: 0, lastFlush: 0, dirty: false };
+  return { node: null, text: '', frozenAt: 0, frozenNodes: 0, consumed: 0, frozenText: '', openCode: null, raf: 0, timer: 0, lastFlush: 0, dirty: false };
 }
 
 function clearPageLive() {
@@ -1268,6 +1268,7 @@ function resetTimeline() {
   clearPageLive();
   unobserveCharts(P.thread);
   unobserveClips(P.thread);
+  releaseMedia(P.thread);
   P.thread.replaceChildren();
   P.older.hidden = true;
   P.older.disabled = false;
@@ -1298,10 +1299,23 @@ function trimPageDom() {
     if (id && !keepIds.has(id)) {
       unobserveClips(cur);
       unobserveCharts(cur);
+      releaseMedia(cur);
       cur.remove();
       removed = true;
     }
     cur = next;
+  }
+  if (removed) {
+    let first = 0;
+    for (let n = P.thread.firstElementChild; n; n = n.nextElementSibling) {
+      const nid = Number(n.dataset?.id);
+      if (nid > 0) {
+        first = nid;
+        break;
+      }
+    }
+    if (first > 0) P.firstId = first;
+    syncPageOlder();
   }
   return removed;
 }

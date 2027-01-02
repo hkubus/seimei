@@ -616,7 +616,7 @@ function richLive(s) {
   if (!node) return;
   const tailSrc = s.text.slice(s.frozenAt || 0);
   const open = openCodeFence(tailSrc);
-  if (open && s.openCode && s.openCode.block.parentNode === node && s.openCode.block === node.lastElementChild) {
+  if (open && s.openCode && open.info === s.openCode.info && s.openCode.block.parentNode === node && s.openCode.block === node.lastElementChild) {
     if (open.body.startsWith(s.openCode.body)) {
       const c = s.openCode.code;
       const first = c.firstChild;
@@ -657,6 +657,7 @@ function richLive(s) {
     s.frozenNodes = keepFrom + added;
     // Advance frozenAt in normalized coordinates by matching the raw prefix consumed.
     const consumed = blocks[freezeCount - 1].endChar;
+    s.frozenText = (s.frozenText || '') + norm.slice(0, consumed);
     s.text = norm.slice(consumed);
     s.frozenAt = 0;
     s.consumed = (s.consumed || 0) + consumed;
@@ -675,7 +676,7 @@ function richLive(s) {
     const block = node.lastElementChild;
     if (block?.classList.contains('code-block')) {
       const code = block.querySelector('pre > code');
-      if (code) s.openCode = { block, code, body: open.body };
+      if (code) s.openCode = { block, code, body: open.body, info: open.info };
     }
   }
 }
@@ -685,10 +686,24 @@ function finalizeLive(s, text) {
   const node = s.node;
   if (!node) return null;
   if (s.frame) cancelAnimationFrame(s.frame);
+  if (s.raf) cancelAnimationFrame(s.raf);
   if (s.timer) clearTimeout(s.timer);
+  s.frame = s.raf = s.timer = 0;
   node.classList.remove('live');
   node.hidden = false;
+  const norm = String(text || '').replace(/\r\n?/g, '\n');
   const frozen = s.frozenNodes || 0;
+  const frozenText = s.frozenText || '';
+  const keepFrozen = frozen <= node.childNodes.length && (s.consumed || 0) === frozenText.length && norm.startsWith(frozenText);
+  if (!keepFrozen) {
+    unobserveCharts(node);
+    unobserveClips(node);
+    node.innerHTML = md(norm, false);
+    drawCharts(node);
+    drawMaths(node);
+    s.openCode = null;
+    return node;
+  }
   const drawn = new Map();
   for (let i = frozen; i < node.childNodes.length; i++) {
     const ch = node.childNodes[i];
@@ -697,8 +712,7 @@ function finalizeLive(s, text) {
     for (const n of ch.querySelectorAll('.chart.drawn, .tex[data-src]')) drawn.set(drawnKey(n), n);
   }
   while (node.childNodes.length > frozen) node.lastChild.remove();
-  const norm = String(text || '').replace(/\r\n?/g, '\n');
-  const html = md(norm.slice(s.consumed || 0), false);
+  const html = md(norm.slice(frozenText.length), false);
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   const frag = tpl.content;
@@ -713,6 +727,8 @@ function consumeMainLive(ev, lane) {
   const s = streams.get('main');
   if (!s || !s.node) return null;
   if (s.lane !== lane || (ev.lane === 't' ? 't' : 'c') !== lane) return null;
+  const evRe = typeof ev.re === 'number' && ev.re > 0 ? ev.re : null;
+  if (s.re !== evRe) return null;
   if (s.node.parentNode !== (lane === 't' ? traj : thread)) return null;
   streams.delete('main');
   const node = finalizeLive(s, ev.text || '');
@@ -3031,7 +3047,7 @@ export function onDelta(text, lane, re = null) {
     node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     const stick = pinned;
     const liveRe = typeof re === 'number' && re > 0 ? re : null;
-    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes: 0, consumed: 0, openCode: null };
+    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes: 0, consumed: 0, frozenText: '', openCode: null };
     streams.set(streamKey, s);
     if (lane !== 't' && liveRe) {
       const before = main.hoistTarget(liveRe)?.start
@@ -3676,7 +3692,7 @@ let slashItems = [];
 let slashActive = 0;
 let slashDismissed = null;
 
-export { richLive, finalizeLive };
+export { richLive, finalizeLive, releaseMedia };
 
 export function setCommands(list) {
   slashCommands = Array.isArray(list)

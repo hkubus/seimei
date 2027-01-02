@@ -51,8 +51,10 @@ class Dictation(val host: Host) {
         private set
     var target by mutableStateOf("")
         private set
-    /** The last levels, 0 to 1, oldest first: the recording bar's waveform, updated in place. */
+    /** The last levels, 0 to 1, oldest first: the recording bar's waveform, published as an immutable snapshot. */
+    private val levelLock = Any()
     private val levelRing = FloatArray(BARS)
+    @Volatile private var levelSnapshot = FloatArray(BARS)
     private var waveformTick by mutableStateOf(0)
     var seconds by mutableStateOf(0)
         private set
@@ -72,8 +74,8 @@ class Dictation(val host: Host) {
 
     /** The waveform buffer for a Canvas draw; reading [waveformTick] there invalidates only the drawing. */
     fun levelsNow(): FloatArray {
-        if (waveformTick < 0) levelRing.fill(0f)
-        return levelRing
+        if (waveformTick < 0) return FloatArray(BARS)
+        return levelSnapshot
     }
 
     /** One phrase on its way: its text once back; cancelled when speech went on after it was sent early. */
@@ -127,7 +129,8 @@ class Dictation(val host: Host) {
         this.target = target
         state = State.RECORDING
         seconds = 0
-        levelRing.fill(0f)
+        synchronized(levelLock) { levelRing.fill(0f) }
+        levelSnapshot = FloatArray(BARS)
         waveformTick++
         results.clear()
         partial = ""
@@ -288,8 +291,13 @@ class Dictation(val host: Host) {
                         // -60 dBFS is silence, -10 is loud speech; the waveform moves at 12.5 Hz.
                         if (frames % 4 == 0) {
                             val level = ((db + 60) / 50).coerceIn(0.0, 1.0).toFloat()
-                            for (i in 1 until BARS) levelRing[i - 1] = levelRing[i]
-                            levelRing[BARS - 1] = level
+                            val next = FloatArray(BARS)
+                            synchronized(levelLock) {
+                                for (i in 1 until BARS) levelRing[i - 1] = levelRing[i]
+                                levelRing[BARS - 1] = level
+                                levelRing.copyInto(next)
+                            }
+                            levelSnapshot = next
                             waveformTick++
                         }
                         seconds = frames / 50

@@ -61,6 +61,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     var phase by mutableStateOf(if (prefs.device != null) Phase.Locked else Phase.Pair)
         private set
+    var keyChecked by mutableStateOf(prefs.device == null)
+        private set
     var authBusy by mutableStateOf(false)
         private set
     var authError by mutableStateOf<String?>(null)
@@ -215,8 +217,15 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     }
     private val memoryTrim = object : ComponentCallbacks2 {
         override fun onTrimMemory(level: Int) {
-            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) images.evictAll()
-            else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) images.trimToSize(images.maxSize() / 2)
+            when (level) {
+                ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+                ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+                ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+                ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> images.evictAll()
+                ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+                ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+                ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> images.trimToSize(images.maxSize() / 2)
+            }
         }
         override fun onLowMemory() = images.evictAll()
         override fun onConfigurationChanged(newConfig: Configuration) {}
@@ -233,6 +242,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             viewModelScope.launch {
                 val exists = withContext(Dispatchers.IO) { runCatching { DeviceKey.exists() }.getOrDefault(false) }
                 if (!exists && phase == Phase.Locked) phase = Phase.Pair
+                keyChecked = true
             }
         }
     }
@@ -425,7 +435,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     }
 
     fun unlock(activity: Activity) {
-        if (authBusy || phase != Phase.Locked) return
+        if (authBusy || phase != Phase.Locked || !keyChecked) return
         authBusy = true
         authError = null
         viewModelScope.launch {

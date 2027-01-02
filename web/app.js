@@ -502,6 +502,7 @@ function handle(ev) {
   } else if (ev.type === 'reset') {
     replayingReset = true;
     catchingUp = true;
+    clearSseQueue();
     mainCache.lastId = 0;
     mainCache.raw = [];
     mainCache.openApprovals.clear();
@@ -605,20 +606,47 @@ let presenceTimer = 0;
 let connGen = 0;
 let sseQueue = [];
 let sseFrame = 0;
+let sseTimer = 0;
 let bootOpenRefresh = false;
+function clearSseQueue() {
+  if (sseFrame) {
+    cancelAnimationFrame(sseFrame);
+    sseFrame = 0;
+  }
+  if (sseTimer) {
+    clearTimeout(sseTimer);
+    sseTimer = 0;
+  }
+  sseQueue = [];
+}
 function flushSse() {
   if (sseFrame) {
     cancelAnimationFrame(sseFrame);
     sseFrame = 0;
   }
+  if (sseTimer) {
+    clearTimeout(sseTimer);
+    sseTimer = 0;
+  }
   if (!sseQueue.length) return;
   const batch = sseQueue;
   sseQueue = [];
-  for (const ev of batch) handle(ev);
+  for (const item of batch) {
+    if (item.gen === connGen) handle(item.ev);
+  }
 }
 function queueEvent(ev) {
-  sseQueue.push(ev);
-  if (!sseFrame) sseFrame = requestAnimationFrame(() => { sseFrame = 0; flushSse(); });
+  sseQueue.push({ ev, gen: connGen });
+  if (document.hidden) {
+    flushSse();
+    return;
+  }
+  if (sseFrame || sseTimer) return;
+  if (typeof requestAnimationFrame === 'function') {
+    sseFrame = requestAnimationFrame(() => { sseFrame = 0; flushSse(); });
+  } else {
+    sseTimer = setTimeout(() => { sseTimer = 0; flushSse(); }, 16);
+  }
 }
 // Set once the page has its history (or the kept chat): before that, a stream from id 0 would replay the whole log.
 let ready = false;
@@ -659,6 +687,7 @@ function suspendStream() {
   hideTimer = 0;
   if (!document.hidden || S.onCall || !source) return;
   connGen++;
+  clearSseQueue();
   clearWatchdog();
   clearTimeout(retryTimer);
   retryTimer = 0;
@@ -670,6 +699,7 @@ function suspendStream() {
 // A phone pauses a background tab and its stream drops; that is not the server sleeping.
 // Losses while hidden or during a quiet reconnect only count once that reconnect fails.
 function lost() {
+  clearSseQueue();
   clearWatchdog();
   if (S.online && !document.hidden && Date.now() > quietUntil) S.awaySince = Date.now();
   S.online = false;
@@ -698,6 +728,7 @@ function connect() {
   clearTimeout(hideTimer);
   hideTimer = 0;
   const gen = ++connGen;
+  clearSseQueue();
   source?.close();
   lastSeen = Date.now();
   const es = new EventSource(`api/stream?after=${mainCache.lastId}`);
@@ -705,6 +736,7 @@ function connect() {
   resetWatchdog();
   es.onopen = () => {
     if (gen !== connGen) return;
+    clearSseQueue();
     replayingReset = false;
     catchingUp = true;
     retryDelay = 2000;

@@ -511,8 +511,9 @@ object CodeFormat : VisualTransformation {
 @Composable
 fun LockScreen(vm: Seimei, activity: Activity) {
     val guard = remember { vm.prefs.keyGuard }
+    val keyChecked = vm.keyChecked
     // A key that nothing guards unlocks at once, unless the user logged out by hand.
-    LaunchedEffect(Unit) { if (guard != KeyGuard.Open || !vm.loggedOut) vm.unlock(activity) }
+    LaunchedEffect(keyChecked) { if (keyChecked && (guard != KeyGuard.Open || !vm.loggedOut)) vm.unlock(activity) }
     // Not rememberSaveable: the password never goes into saved state.
     var password by remember { mutableStateOf("") }
     val cs = MaterialTheme.colorScheme
@@ -527,7 +528,7 @@ fun LockScreen(vm: Seimei, activity: Activity) {
             Icon(painterResource(R.drawable.ic_seimei_monochrome), null, Modifier.requiredSize(72.dp), tint = cs.primary)
         }
         Text(vm.brand, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
-        Button({ vm.unlock(activity) }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
+        Button({ vm.unlock(activity) }, enabled = keyChecked && !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
             Icon(if (guard == KeyGuard.Fingerprint) Icons.fingerprint else Icons.lock, null, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
             Text(guard.button, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
