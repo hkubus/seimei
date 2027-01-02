@@ -3715,6 +3715,10 @@ impl Pool {
         for c in closing {
             let _ = c.await;
         }
+        self.flush_save();
+        if let Some(swarms) = self.swarms.get() {
+            swarms.flush();
+        }
     }
 
     pub fn running(&self) -> usize {
@@ -3814,6 +3818,7 @@ impl Pool {
             })
             .collect();
         self.saver.save(&recs);
+        drop(_serial);
         if self.events.has_subscribers() {
             self.events.flash(self.listing());
         }

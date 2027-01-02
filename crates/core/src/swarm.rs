@@ -447,11 +447,13 @@ impl Swarms {
     pub fn mark_settled(&self, id: &str, at: Option<f64>) -> bool {
         let mut list = self.list.lock().unwrap();
         let Some(s) = list.iter_mut().find(|s| s.id == id) else { return false };
-        let fresh = at.is_some() && s.settled_at.is_none();
-        s.settled_at = at;
+        let fresh = at.is_some() && s.settled_at.is_none() && s.status == "running";
         if fresh {
+            s.settled_at = at;
             s.status = "done".into();
             s.updated_at = now();
+        } else if at.is_none() {
+            s.settled_at = None;
         }
         let changed = fresh || at.is_none();
         drop(list);

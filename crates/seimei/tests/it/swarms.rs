@@ -257,8 +257,12 @@ async fn swarm_tool_lifecycle_and_sharded_add() {
     assert_eq!(s.board[0].mentions, vec!["scout-1".to_string()]);
     let w1c = w1.clone();
     assert!(until(20, || said_from(&w1c, 1).iter().any(|t| t.contains("You said:"))).await, "{:?}", said(&w1, 0));
-    let w1d = w1.clone();
-    assert!(until(20, || w1d.state() == "done").await, "{}", w1.state());
+    let (w1d, sw, sid) = (w1.clone(), rig.swarms.clone(), id.clone());
+    assert!(
+        until(20, move || w1d.state() == "done" && sw.status(&sid).as_deref() == Some("done")).await,
+        "{}",
+        w1.state()
+    );
 
     // pause refuses new posts; resume takes them again; stop ends the swarm; close removes it.
     let r = swarm(&rig.tools, json!({"action": "pause", "swarm_id": id})).await;
