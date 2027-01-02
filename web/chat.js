@@ -1341,7 +1341,8 @@ function settle(done) {
     else settleCard(card, done);
   }
   syncExpiryTimer();
-  if (!batching) render();
+  if (!batching && !sseBatch) render();
+  else if (sseBatch) sseBatch.needsRender = true;
 }
 
 export const waitingApprovals = () => [...openApprovals].map((aid) => [aid, firstApproval(aid)]);
@@ -1593,6 +1594,13 @@ function audioChip(f, from, ext) {
   audio.addEventListener('ended', () => {
     loading = false;
     if (activeAudio === audio) activeAudio = null;
+    if (blobUrl) {
+      releaseBlob();
+      audio.removeAttribute('src');
+      try { audio.load(); } catch {}
+      loaded = false;
+      triedBlob = false;
+    }
     setBtn('play');
     setProgress(audio.duration || 0, audio.duration);
   });
@@ -2016,6 +2024,7 @@ export class Renderer {
       if (!bucket) {
         bucket = { items: [] };
         this.turns.set(turnId, bucket);
+        capMap(this.turns, 64);
       }
       if (!bucket.items.some(match)) bucket.items.push(item);
     } else if (this.legacy) {
@@ -2050,6 +2059,7 @@ export class Renderer {
     if (!bucket) {
       bucket = { items: [] };
       this.turns.set(turnId, bucket);
+      capMap(this.turns, 64);
     }
     const detached = { kind: 'assistant', ev: { id: prevId, text: prevText }, node: null, t: prevT || 0 };
     const idx = bucket.items.findIndex((x) => x.node === targetNode);
@@ -2835,7 +2845,10 @@ export class Renderer {
       const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
       if (saidLabel && prev?.classList.contains('trig') && prev.textContent === `after ${saidLabel}`) prev.remove();
       const card = this.put(node);
-      if (ev.event === 'asking') this.asks.set(ev.worker, card);
+      if (ev.event === 'asking') {
+        this.asks.set(ev.worker, card);
+        capMap(this.asks, 128);
+      }
       if (VERB[ev.event]) replyable(card, ev, `${ev.name} ${VERB[ev.event]}: ${firstLine(ev.text)}`);
     }
     else if (ev.type === 'image') this.put(shown(ev));
@@ -2849,6 +2862,63 @@ export class Renderer {
       this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
     }
     else if (ev.type === 'rate_limit') this.put(el('div', `note ${ev.status === 'rejected' ? 'error' : 'warn'}`, limitText(ev)));
+  }
+
+  // Drop entries whose DOM nodes were detached by trimming so old subtrees can be collected.
+  pruneDisconnected() {
+    for (const [k, v] of this.byId) {
+      if ((v?.node && !v.node.isConnected) || (v?.span && !v.span.isConnected)) this.byId.delete(k);
+    }
+    for (const [k, act] of this.tools) {
+      if (!act?.node?.isConnected) this.tools.delete(k);
+    }
+    for (const [k, v] of this.completed) {
+      if (!v?.trace?.node?.isConnected) this.completed.delete(k);
+    }
+    for (const [k, bucket] of this.turns) {
+      let hadNode = false;
+      const kept = [];
+      for (const it of bucket.items) {
+        if (it?.node) {
+          hadNode = true;
+          if (it.node.isConnected) kept.push(it);
+        } else {
+          kept.push(it);
+        }
+      }
+      if (!kept.length || (hadNode && !kept.some((it) => it?.node))) this.turns.delete(k);
+      else if (kept.length !== bucket.items.length) bucket.items = kept;
+    }
+    for (const [k, act] of this.liveActivities) {
+      if (!act?.node?.isConnected) this.liveActivities.delete(k);
+    }
+    for (const [k, v] of this.replacedIds) {
+      if (!v?.node?.isConnected) this.replacedIds.delete(k);
+    }
+    for (const [k, v] of this.watchMessages) {
+      if (!v?.node?.isConnected) this.watchMessages.delete(k);
+    }
+    for (const [mid, wid] of this.watchByMsgId) {
+      if (!this.watchMessages.has(wid)) this.watchByMsgId.delete(mid);
+    }
+    for (const [k, v] of this.notes) {
+      if (!v?.node?.isConnected) this.notes.delete(k);
+    }
+    for (const [k, node] of this.seenFrom) {
+      if (node && !node.isConnected) this.seenFrom.delete(k);
+    }
+    for (const [k, card] of this.asks) {
+      if (!card?.isConnected) this.asks.delete(k);
+    }
+    this.users = this.users.filter((u) => u.start?.isConnected);
+    if (this.activity && !this.activity.node?.isConnected) this.activity = null;
+    if (this.liveAct && !this.liveAct.node?.isConnected) this.liveAct = null;
+    for (const [aid, set] of approvals) {
+      for (const card of set) {
+        if (!card.isConnected) set.delete(card);
+      }
+      if (!set.size) approvals.delete(aid);
+    }
   }
 }
 
@@ -3073,16 +3143,29 @@ const TRIM_TO = 450;
 
 function releaseMedia(root) {
   if (!root) return;
-  const media = root.matches?.('audio[src^="blob:"], video[src^="blob:"]')
+  const media = root.matches?.('audio, video')
     ? [root]
-    : root.querySelectorAll?.('audio[src^="blob:"], video[src^="blob:"]') || [];
+    : root.querySelectorAll?.('audio, video') || [];
   for (const m of media) {
-    URL.revokeObjectURL(m.src);
-    m.removeAttribute('src');
+    try { if (!m.paused) m.pause?.(); } catch {}
+    if (activeAudio === m) activeAudio = null;
+    const src = m.getAttribute?.('src') || m.src || '';
+    if (src.startsWith('blob:')) URL.revokeObjectURL(src);
+    m.removeAttribute?.('src');
+    try { m.load?.(); } catch {}
   }
 }
 
-function trimLane(box) {
+function revokePending(node) {
+  if (!node) return;
+  for (const img of node.querySelectorAll?.('img[src^="blob:"]') || []) URL.revokeObjectURL(img.src);
+  if (node._blobUrls) {
+    for (const u of node._blobUrls) URL.revokeObjectURL(u);
+    node._blobUrls = null;
+  }
+}
+
+function trimLane(box, renderer = null) {
   if (box.childElementCount <= MAX_DOM) return false;
   const kids = box.children;
   let cutId = 0;
@@ -3099,7 +3182,7 @@ function trimLane(box) {
     if (id >= cutId) break;
     const keep = cur.classList.contains('older') || cur.classList.contains('empty')
       || cur.classList.contains('traj-empty') || cur.classList.contains('live')
-      || cur.classList.contains('asking')
+      || cur.classList.contains('pending') || cur.classList.contains('asking')
       || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
     if (!keep) {
       offscreenPing.removeNode(cur);
@@ -3111,12 +3194,26 @@ function trimLane(box) {
     }
     cur = next;
   }
+  if (removed) renderer?.pruneDisconnected();
   return removed;
 }
 
-function trimLiveDom() {
-  const trimmed = trimLane(thread) | trimLane(traj);
+function trimLiveDom(stick = true) {
+  const activeBox = S.lane === 't' ? traj : thread;
+  const anchor = !stick && activeBox.childElementCount > MAX_DOM;
+  const prevH = anchor ? log.scrollHeight : 0;
+  const prevTop = anchor ? log.scrollTop : 0;
+  const trimmedMain = trimLane(thread, main);
+  const trimmedTraj = trimLane(traj, trail);
+  const trimmed = trimmedMain || trimmedTraj;
   if (!trimmed) return;
+  if (anchor && (S.lane === 't' ? trimmedTraj : trimmedMain)) {
+    const delta = prevH - log.scrollHeight;
+    if (delta > 0) {
+      log.scrollTop = Math.max(0, prevTop - delta);
+      lastTop = log.scrollTop;
+    }
+  }
   // Clamp firstId to the oldest kept DOM element across both lanes so loadOlder never duplicates kept cards or messages.
   let minId = Infinity;
   for (const box of [thread, traj]) {
@@ -3132,10 +3229,55 @@ function trimLiveDom() {
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
 }
 
+let sseBatch = null;
+
+export function beginSseBatch() {
+  if (sseBatch) {
+    sseBatch.depth++;
+    return;
+  }
+  sseBatch = {
+    depth: 1,
+    sampled: false,
+    near: false,
+    stick: false,
+    dirty: false,
+    missedChanged: false,
+    needsRender: false,
+    pings: [],
+  };
+}
+
+export function endSseBatch() {
+  if (!sseBatch) return;
+  if (--sseBatch.depth > 0) return;
+  const b = sseBatch;
+  sseBatch = null;
+  if (b.dirty) {
+    appendLiveNodes();
+    hello();
+    trimLiveDom(b.stick);
+    if (b.stick) {
+      toBottom();
+    } else if (b.missedChanged) {
+      jumpState();
+    }
+    if (b.pings.length) {
+      const byNode = new Map();
+      for (const info of b.pings) byNode.set(info.node, info);
+      for (const info of byNode.values()) {
+        offscreenPing.notify(info.node, info.kind, info.id);
+      }
+    }
+  }
+  if (b.needsRender) render();
+}
+
 export function finishReplay() {
-  trimLiveDom();
+  const stick = pinned || nearBottom();
+  trimLiveDom(stick);
   hello();
-  if (pinned || nearBottom()) toBottom();
+  if (stick) toBottom();
 }
 
 // A logged event: draw it, keep the streaming replies last, and follow the bottom.
@@ -3146,13 +3288,24 @@ export function addEvent(ev, replaying = false) {
   }
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
     const p = pending.get(ev.cid);
-    for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    revokePending(p);
     p.remove();
     pending.delete(ev.cid);
   }
   if (ev.id != null && (main.hasSeen(ev.id) || trail.hasSeen(ev.id))) return false;
+  const inBatch = !replaying && sseBatch !== null;
   // The user's own message always comes into view, even sent while scrolled up.
-  const stick = replaying ? false : (nearBottom() || ev.type === 'user');
+  let stick = false;
+  if (inBatch) {
+    if (!sseBatch.sampled) {
+      sseBatch.sampled = true;
+      sseBatch.near = nearBottom();
+    }
+    stick = sseBatch.near || ev.type === 'user';
+    if (stick) sseBatch.stick = true;
+  } else if (!replaying) {
+    stick = nearBottom() || ev.type === 'user';
+  }
   const liveClear = ev.type === 'assistant' && !ev.command;
   const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
     ? thread.querySelector(':scope > .msg.user.pending')
@@ -3164,19 +3317,28 @@ export function addEvent(ev, replaying = false) {
     route(ev);
     if (liveClear && streams.has('main')) clearLive('main');
     editedInPlace = liveRowEvents.some((info) => info.inPlace);
-    appendLiveNodes();
-    if (!replaying) hello();
-    if (stick) {
-      if (!replaying) trimLiveDom();
-      toBottom();
-    }
-    else if (!replaying && !editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
-      missed[laneKey()]++;
-      jumpState();
-    }
-    if (!replaying) {
-      for (const info of liveRowEvents) {
-        offscreenPing.notify(info.node, info.kind, info.id);
+    if (inBatch) {
+      sseBatch.dirty = true;
+      if (!stick && !editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+        missed[laneKey()]++;
+        sseBatch.missedChanged = true;
+      }
+      if (liveRowEvents.length) sseBatch.pings.push(...liveRowEvents);
+    } else {
+      appendLiveNodes();
+      if (!replaying) hello();
+      if (!replaying) trimLiveDom(stick);
+      if (stick) {
+        toBottom();
+      }
+      else if (!replaying && !editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+        missed[laneKey()]++;
+        jumpState();
+      }
+      if (!replaying) {
+        for (const info of liveRowEvents) {
+          offscreenPing.notify(info.node, info.kind, info.id);
+        }
       }
     }
   } finally {
@@ -3258,6 +3420,43 @@ function slideOut(node, was, dir) {
   frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
 }
 
+// Binary-search visible lane children by offsetTop so off-screen content-visibility: auto rows stay skipped.
+export function visibleLaneChildren(out, lo, hi) {
+  const kids = out?.children;
+  if (!kids || !kids.length) return [];
+  let l = 0;
+  let r = kids.length - 1;
+  let first = -1;
+  while (l <= r) {
+    const mid = (l + r) >> 1;
+    let probe = mid;
+    while (probe <= r && kids[probe].hidden) probe++;
+    if (probe > r) {
+      r = mid - 1;
+      continue;
+    }
+    const c = kids[probe];
+    const bot = c.offsetTop + c.offsetHeight;
+    if (bot < lo) {
+      l = probe + 1;
+    } else {
+      first = probe;
+      r = mid - 1;
+    }
+  }
+  if (first < 0) return [];
+  const visible = [];
+  for (let i = first; i < kids.length; i++) {
+    const c = kids[i];
+    if (c.hidden) continue;
+    const top = c.offsetTop;
+    const bot = top + c.offsetHeight;
+    if (top > hi) break;
+    if (bot >= lo) visible.push({ el: c, top });
+  }
+  return visible;
+}
+
 export function showLane(lane, goto = null) {
   if (lane !== S.lane) {
     // Lateral: the outgoing lane slides out to one side while the incoming one slides in from the other
@@ -3266,18 +3465,7 @@ export function showLane(lane, goto = null) {
     const scroll = log.scrollTop;
     const viewH = log.clientHeight;
     const outOffset = out.offsetTop;
-    const visible = [];
-    if (!reduced()) {
-      const lo = scroll - outOffset - 160;
-      const hi = scroll - outOffset + viewH + 160;
-      for (let c = out.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.hidden) continue;
-        const top = c.offsetTop;
-        const bot = top + c.offsetHeight;
-        if (bot >= lo && top <= hi) visible.push({ el: c, top });
-        else if (top > hi) break;
-      }
-    }
+    const visible = reduced() ? [] : visibleLaneChildren(out, scroll - outOffset - 160, scroll - outOffset + viewH + 160);
     const was = { top: outOffset - scroll, height: out.offsetHeight, scroll, offset: outOffset, viewH, visible };
     scrolls[S.lane] = pinned ? null : log.scrollTop;
     S.lane = lane;
@@ -3315,6 +3503,13 @@ let firstId = null;
 let loadingOlder = false;
 
 export function resetChat() {
+  if (sseBatch) {
+    sseBatch.sampled = false;
+    sseBatch.stick = false;
+    sseBatch.dirty = false;
+    sseBatch.missedChanged = false;
+    sseBatch.pings = [];
+  }
   clearLive();
   offscreenPing.dismiss?.();
   asks.clear();
@@ -3353,13 +3548,20 @@ export function resetChat() {
 }
 
 export function resetChatView({ threadId = null, events = [], state = null, fromCache = false } = {}) {
+  if (sseBatch) {
+    sseBatch.sampled = false;
+    sseBatch.stick = false;
+    sseBatch.dirty = false;
+    sseBatch.missedChanged = false;
+    sseBatch.pings = [];
+  }
   saveDraft(true);
   clearLive();
   clearStopping();
   closeSlashMenu();
   quoteOff();
   for (const node of pending.values()) {
-    for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    revokePending(node);
     node.remove();
   }
   pending.clear();
@@ -3405,7 +3607,7 @@ export function loadHistory(r) {
     r.events.forEach((ev) => {
       if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
         const p = pending.get(ev.cid);
-        for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+        revokePending(p);
         p.remove();
         pending.delete(ev.cid);
       }
@@ -3604,10 +3806,22 @@ function pendingBubble(cid, text, sending, reply, mode = null) {
     const box = el('div', 'files');
     docs.forEach((a) => box.append(el('div', 'fchip', a.name)));
     node.append(box);
+    const fileUrls = docs.map((a) => a.url).filter((u) => typeof u === 'string' && u.startsWith('blob:'));
+    if (fileUrls.length) node._blobUrls = fileUrls;
   }
   if (text) node.append(document.createTextNode(text));
   node.dataset.cid = cid;
   return node;
+}
+
+function revokeFileUrls(sending, node = null) {
+  for (const a of sending) {
+    if (a.kind === 'file' && a.url) {
+      URL.revokeObjectURL(a.url);
+      a.url = null;
+    }
+  }
+  if (node) node._blobUrls = null;
 }
 
 async function deliver(text, sending, reply = null, retryCid = null) {
@@ -3655,7 +3869,8 @@ async function deliver(text, sending, reply = null, retryCid = null) {
     });
     edit.addEventListener('click', () => {
       pending.delete(cid);
-      for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+      revokePending(node);
+      revokeFileUrls(sending, node);
       node.remove();
       if (text) {
         input.value = input.value ? `${text}\n${input.value}` : text;
@@ -3669,7 +3884,8 @@ async function deliver(text, sending, reply = null, retryCid = null) {
     });
     del.addEventListener('click', () => {
       pending.delete(cid);
-      for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+      revokePending(node);
+      revokeFileUrls(sending, node);
       node.remove();
       hello();
     });
@@ -3677,6 +3893,7 @@ async function deliver(text, sending, reply = null, retryCid = null) {
     node.append(row);
     return;
   }
+  revokeFileUrls(sending, node);
   if (S.activeThread !== targetThread) return;
   if (res?.event) addEvent(res.event);
   if (res?.reply) addEvent(res.reply);

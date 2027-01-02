@@ -1,7 +1,7 @@
 // The drawer's quieter pages: the armed watch rules, and every picture and file shown or sent in the chat.
 import { $, S, hooks, brand, el, svg, ago, clock, dayKey, dayLabel, getJSON, snack, view } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
-import { fileChip } from './chat.js';
+import { fileChip, releaseMedia } from './chat.js';
 import { postJSON } from './agents.js';
 
 // ---------- watches (crates/core/src/watches.rs rows) ----------
@@ -157,6 +157,7 @@ export async function showFiles() {
 
 function renderFiles() {
   const page = $('files');
+  releaseMedia(page);
   if (galleryFailed && !gallery) {
     // A failed fetch is not an empty gallery: say so and offer a retry.
     const empty = el('div', 'empty');
