@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -45,6 +45,8 @@ pub struct Browser {
     name: Mutex<Option<String>>,
     /// Where tab screenshots go: the desktop's shot folder.
     shots: PathBuf,
+    /// Last time a warm agent-browser call re-touched the desktop agent display.
+    agent_touched: Mutex<Option<Instant>>,
 }
 
 /// One tab: id, title, URL and what it is doing.
@@ -308,6 +310,7 @@ impl Browser {
             reads: Default::default(),
             name: Mutex::default(),
             shots,
+            agent_touched: Mutex::default(),
         }
     }
 
@@ -330,8 +333,24 @@ impl Browser {
         let (Some(start), Some(sock)) = (self.starter.get(), self.agent_sock.get()) else {
             return Err("The agent browser needs the desktop plugin on niri, KDE Plasma or GNOME.".into());
         };
+        if b.link.connected().await {
+            // Keep the idle stop from reaping a display in active use without scanning /proc on every call.
+            let due = {
+                let mut at = self.agent_touched.lock().unwrap();
+                let due = at.is_none_or(|t| t.elapsed() >= Duration::from_secs(20));
+                if due {
+                    *at = Some(Instant::now());
+                }
+                due
+            };
+            if due {
+                let _ = start(sock.clone()).await;
+            }
+            return Ok(b);
+        }
         // On every call: it starts what is missing, and the use keeps the agent display from its idle stop.
         start(sock.clone()).await?;
+        *self.agent_touched.lock().unwrap() = Some(Instant::now());
         for _ in 0..450 {
             if b.link.connected().await {
                 return Ok(b);
@@ -436,10 +455,15 @@ impl Browser {
         }
         let r = self.link.call("screenshot", 60, args).await.map_err(|e| self.page_error(e))?;
         let data = as_text(&r["data"]);
-        let (head, body) = data.split_once(',').ok_or("the browser sent no image")?;
-        let png = head.contains("image/png");
-        let bytes = b64_decode(body).ok_or("the browser sent a broken image")?;
-        let path = shot_file(&self.shots, &bytes, if png { "image/png" } else { "image/jpeg" })?;
+        let shots = self.shots.clone();
+        let path = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+            let (head, body) = data.split_once(',').ok_or("the browser sent no image")?;
+            let png = head.contains("image/png");
+            let bytes = b64_decode(body).ok_or("the browser sent a broken image")?;
+            shot_file(&shots, &bytes, if png { "image/png" } else { "image/jpeg" })
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let what = if truthy(&a["ref"]) {
             format!("element {}", as_text(&a["ref"]))
         } else if truthy(&a["full"]) {

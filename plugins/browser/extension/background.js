@@ -159,6 +159,47 @@ async function capture(id, opts) {
   }
 }
 
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(r.error || new Error('could not read the screenshot'));
+    r.readAsDataURL(blob);
+  });
+}
+
+// Re-encodes one captured screenshot locally until it fits SHOT_MAX, so the page is captured only once.
+async function fitShot(data) {
+  if (data.length <= SHOT_MAX) {
+    return { data, kind: data.startsWith('data:image/png') ? 'png' : 'jpeg', scale: 1 };
+  }
+  const img = await createImageBitmap(await (await fetch(data)).blob());
+  const steps = [
+    ['image/jpeg', 0.9, 1], ['image/jpeg', 0.75, 1], ['image/jpeg', 0.75, 0.7],
+    ['image/jpeg', 0.7, 0.5], ['image/jpeg', 0.6, 0.35],
+  ];
+  let last = { data, kind: 'png', scale: 1 };
+  for (const [mime, quality, scale] of steps) {
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    let out;
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const canvas = new OffscreenCanvas(w, h);
+      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+      out = await blobToDataUrl(await canvas.convertToBlob({ type: mime, quality }));
+    } else {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+      out = canvas.toDataURL(mime, quality);
+    }
+    last = { data: out, kind: mime === 'image/png' ? 'png' : 'jpeg', scale };
+    if (out.length <= SHOT_MAX) break;
+  }
+  return last;
+}
+
 // The frames of each tab's last read with elements: f1 is frames.get(tab)[0].
 const frames = new Map();
 
@@ -368,17 +409,10 @@ const OPS = {
     else if (args.full) rect = { x: 0, y: 0, width: b.viewW, height: Math.min(b.height, 16384) };
     else rect = { x: b.x, y: b.y, width: b.viewW, height: b.viewH };
     if (rect.width < 1 || rect.height < 1) throw new Error('the element has no size on the page');
-    const ladder = [['png', 100, 1], ['jpeg', 90, 1], ['jpeg', 75, 1], ['jpeg', 75, 0.7], ['jpeg', 70, 0.5], ['jpeg', 60, 0.35]];
-    let data = '';
-    let used = ladder[0];
-    for (const step of ladder) {
-      const [format, quality, scale] = step;
-      data = await capture(t.id, { format, quality, rect, scale });
-      used = step;
-      if (data.length <= SHOT_MAX) break;
-    }
+    const data = await capture(t.id, { format: 'png', quality: 100, rect, scale: 1 });
+    const fit = await fitShot(data);
     return {
-      data, kind: used[0], scale: used[2], width: Math.round(rect.width), height: Math.round(rect.height),
+      data: fit.data, kind: fit.kind, scale: fit.scale, width: Math.round(rect.width), height: Math.round(rect.height),
       url: t.url, title: t.title || '',
     };
   },

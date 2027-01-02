@@ -271,7 +271,9 @@ if (!globalThis.seimeiPage) {
         } else {
           throw new Error(`unknown action ${action}`);
         }
-        await page.settle(1500);
+        // Focus and scrolling need no mutation wait; filling only waits briefly for a form to react.
+        const max = action === 'focus' || action === 'scroll' ? 0 : action === 'fill' ? 500 : 1200;
+        if (max > 0) await page.settle(max);
       } finally {
         restore();
       }
@@ -285,14 +287,14 @@ if (!globalThis.seimeiPage) {
       };
     },
 
-    // Resolves when the DOM has been quiet for 300 ms, or after max ms.
+    // Resolves when the DOM has been quiet for 100 ms, or after max ms.
     settle(max) {
       return new Promise((resolve) => {
         let quiet;
         const done = () => { obs.disconnect(); clearTimeout(quiet); clearTimeout(cap); resolve(); };
-        const obs = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, 300); });
+        const obs = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, 100); });
         obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-        quiet = setTimeout(done, 300);
+        quiet = setTimeout(done, 100);
         const cap = setTimeout(done, max);
       });
     },

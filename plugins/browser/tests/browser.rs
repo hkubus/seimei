@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -144,5 +145,46 @@ async fn a_reconnected_browser_forgets_its_tabs() {
     let r = b.call("browser_close", &json!({"tabs": [12]}), &user).await;
     assert_eq!(r["content"][0]["text"], "The user denied it; no tabs closed.");
     assert_eq!(shared.lock().unwrap().cards.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A warm agent-browser call returns through the connected link without invoking the desktop starter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_agent_browser_skips_the_desktop_starter() {
+    let dir = std::env::temp_dir().join(format!("seimei-browser-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared.lock().unwrap().step = json!({"replies": {"tabs": {"tabs": [], "focused": 1}}});
+    let b = Arc::new(Browser::new(Some(&dir)));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let s = starts.clone();
+    b.set_starter(Box::new(move |_| {
+        let s = s.clone();
+        Box::pin(async move {
+            s.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        })
+    }));
+    let sock = dir.join("agent.sock");
+    tokio::spawn(b.clone().serve_agent(sock.clone()));
+    connector(sock, shared.clone());
+    let agent = b.agent.as_ref().unwrap();
+    for _ in 0..100 {
+        if agent.link.connected().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let user = User(shared);
+    let r = b.call("browser_tabs", &json!({"browser": "agent"}), &user).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["content"][0]["text"], "No tabs open.");
+    let after_warmup = starts.load(Ordering::SeqCst);
+    assert!(after_warmup <= 1, "the first call may refresh the idle timer once");
+    for _ in 0..5 {
+        let r = b.call("browser_tabs", &json!({"browser": "agent"}), &user).await;
+        assert_eq!(r["content"][0]["text"], "No tabs open.");
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), after_warmup, "warm calls must not rerun the /proc-scanning starter");
     let _ = std::fs::remove_dir_all(&dir);
 }
