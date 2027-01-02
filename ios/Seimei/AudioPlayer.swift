@@ -20,6 +20,14 @@ enum AudioSessionQueue {
         }
     }
 
+    static func perform<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            shared.async {
+                cont.resume(returning: work())
+            }
+        }
+    }
+
     static func run(_ work: @escaping @Sendable () -> Void) {
         shared.async(execute: work)
     }
@@ -202,6 +210,8 @@ final class AudioClipPlayer {
     }
 
     func pause() {
+        loadTask?.cancel()
+        loadTask = nil
         stopTicker()
         if let player, let id = activeFileId {
             player.pause()
@@ -365,7 +375,7 @@ final class AudioClipPlayer {
     }
 
     private func releaseSessionIfIdle() {
-        guard !isPlaying else { return }
+        guard !isPlaying, !isLoading else { return }
         if onSessionRelease?() == true {
             return
         }

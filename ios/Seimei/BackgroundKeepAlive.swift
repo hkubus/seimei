@@ -10,6 +10,7 @@ final class BackgroundKeepAlive {
     private(set) var isActive = false
     var isPlaying: Bool { isActive && engine.isPlaying }
     private let engine = Engine()
+    private var generation: UInt64 = 0
     private var timeoutTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
 
@@ -23,17 +24,20 @@ final class BackgroundKeepAlive {
             return
         }
         isActive = true
+        generation &+= 1
+        let startGeneration = generation
+        engine.setGeneration(startGeneration)
         installObservers()
         if armTimeout {
             scheduleTimeout(onTimeout: onTimeout)
         }
-        let preserveClip = AudioClipPlayer.shared.isPlaying
+        let preserveClip = AudioClipPlayer.shared.isPlaying || AudioClipPlayer.shared.isLoading
         let engine = self.engine
         AudioSessionQueue.run { [weak self] in
-            let ok = engine.start(preserveClipSession: preserveClip)
+            let ok = engine.start(preserveClipSession: preserveClip, generation: startGeneration)
             if !ok {
                 Task { @MainActor [weak self] in
-                    guard let self, self.isActive else { return }
+                    guard let self, self.isActive, self.generation == startGeneration else { return }
                     self.stop()
                 }
             }
@@ -61,10 +65,22 @@ final class BackgroundKeepAlive {
     /// Re-activates the audio session and restarts the silent player if iOS paused or invalidated it.
     func ensurePlaying() {
         guard isActive else { return }
-        let preserveClip = AudioClipPlayer.shared.isPlaying
+        let currentGeneration = generation
+        let preserveClip = AudioClipPlayer.shared.isPlaying || AudioClipPlayer.shared.isLoading
         let engine = self.engine
         AudioSessionQueue.run {
-            engine.ensurePlaying(preserveClipSession: preserveClip)
+            engine.ensurePlaying(preserveClipSession: preserveClip, generation: currentGeneration)
+        }
+    }
+
+    /// Re-activates the audio session and waits until the queue attempt finishes before checking `isPlaying`.
+    func ensurePlayingAsync() async {
+        guard isActive else { return }
+        let currentGeneration = generation
+        let preserveClip = AudioClipPlayer.shared.isPlaying || AudioClipPlayer.shared.isLoading
+        let engine = self.engine
+        await AudioSessionQueue.perform {
+            engine.ensurePlaying(preserveClipSession: preserveClip, generation: currentGeneration)
         }
     }
 
@@ -77,19 +93,23 @@ final class BackgroundKeepAlive {
         observers.removeAll()
         let wasActive = isActive
         isActive = false
-        let shouldDeactivate = wasActive && !AudioClipPlayer.shared.isPlaying
+        generation &+= 1
+        let stopGeneration = generation
+        engine.setGeneration(stopGeneration)
+        let shouldDeactivate = wasActive && !AudioClipPlayer.shared.isPlaying && !AudioClipPlayer.shared.isLoading
         let engine = self.engine
         AudioSessionQueue.run {
-            engine.stop(deactivateSession: shouldDeactivate)
+            engine.stop(deactivateSession: shouldDeactivate, generation: stopGeneration)
         }
     }
 
     /// Restores silent mixed playback after an inline audio clip pauses or finishes.
     func restoreSessionAfterClip() {
         guard isActive else { return }
+        let currentGeneration = generation
         let engine = self.engine
         AudioSessionQueue.run {
-            engine.restoreAfterClip()
+            engine.restoreAfterClip(generation: currentGeneration)
         }
     }
 
@@ -146,10 +166,11 @@ final class BackgroundKeepAlive {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive else { return }
-                let preserveClip = AudioClipPlayer.shared.isPlaying
+                let currentGeneration = self.generation
+                let preserveClip = AudioClipPlayer.shared.isPlaying || AudioClipPlayer.shared.isLoading
                 let engine = self.engine
                 AudioSessionQueue.run {
-                    engine.resetAndRestart(preserveClipSession: preserveClip)
+                    engine.resetAndRestart(preserveClipSession: preserveClip, generation: currentGeneration)
                 }
             }
         }
@@ -163,6 +184,7 @@ final class BackgroundKeepAlive {
         private static let playbackVolume: Float = 0.5
         private let stateLock = NSLock()
         private var player: AVAudioPlayer?
+        private var activeGeneration: UInt64 = 0
 
         var isPlaying: Bool {
             stateLock.lock()
@@ -171,26 +193,50 @@ final class BackgroundKeepAlive {
             return playing
         }
 
-        func start(preserveClipSession: Bool) -> Bool {
+        func setGeneration(_ generation: UInt64) {
+            stateLock.lock()
+            activeGeneration = generation
+            stateLock.unlock()
+        }
+
+        private func currentGeneration() -> UInt64 {
+            stateLock.lock()
+            let current = activeGeneration
+            stateLock.unlock()
+            return current
+        }
+
+        func start(preserveClipSession: Bool, generation: UInt64) -> Bool {
+            guard currentGeneration() == generation else { return false }
             let session = AVAudioSession.sharedInstance()
             do {
                 try configureAndActivateSession(session, preserveClipSession: preserveClipSession)
                 let audioPlayer = try makePlayer()
                 guard audioPlayer.play() else {
-                    try? session.setActive(false)
+                    if !preserveClipSession && currentGeneration() == generation {
+                        try? session.setActive(false)
+                    }
                     return false
                 }
                 stateLock.lock()
+                if activeGeneration != generation {
+                    stateLock.unlock()
+                    audioPlayer.stop()
+                    return false
+                }
+                let previous = player
                 player = audioPlayer
                 stateLock.unlock()
+                previous?.stop()
                 return true
             } catch {
-                stop(deactivateSession: !preserveClipSession)
+                stop(deactivateSession: !preserveClipSession, generation: generation)
                 return false
             }
         }
 
-        func ensurePlaying(preserveClipSession: Bool) {
+        func ensurePlaying(preserveClipSession: Bool, generation: UInt64) {
+            guard currentGeneration() == generation else { return }
             stateLock.lock()
             let existing = player
             stateLock.unlock()
@@ -198,12 +244,17 @@ final class BackgroundKeepAlive {
             let session = AVAudioSession.sharedInstance()
             do {
                 try configureAndActivateSession(session, preserveClipSession: preserveClipSession)
-                if let existing, existing.play() {
+                if let existing, currentGeneration() == generation, existing.play() {
                     return
                 }
                 let fresh = try makePlayer()
                 if fresh.play() {
                     stateLock.lock()
+                    if activeGeneration != generation {
+                        stateLock.unlock()
+                        fresh.stop()
+                        return
+                    }
                     player = fresh
                     stateLock.unlock()
                 }
@@ -212,31 +263,34 @@ final class BackgroundKeepAlive {
             }
         }
 
-        func restoreAfterClip() {
+        func restoreAfterClip(generation: UInt64) {
+            guard currentGeneration() == generation else { return }
             let session = AVAudioSession.sharedInstance()
             do {
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 try session.setActive(true)
-                ensurePlaying(preserveClipSession: false)
+                ensurePlaying(preserveClipSession: false, generation: generation)
             } catch {
                 // Keep active state so interruption-end or the next sync tick can recover.
             }
         }
 
-        func resetAndRestart(preserveClipSession: Bool) {
+        func resetAndRestart(preserveClipSession: Bool, generation: UInt64) {
+            guard currentGeneration() == generation else { return }
             stateLock.lock()
             player = nil
             stateLock.unlock()
-            ensurePlaying(preserveClipSession: preserveClipSession)
+            ensurePlaying(preserveClipSession: preserveClipSession, generation: generation)
         }
 
-        func stop(deactivateSession: Bool) {
+        func stop(deactivateSession: Bool, generation: UInt64) {
             stateLock.lock()
             let current = player
             player = nil
+            let stillCurrent = activeGeneration == generation
             stateLock.unlock()
             current?.stop()
-            if deactivateSession {
+            if deactivateSession && stillCurrent {
                 // Mix-with-others never interrupts other apps, so avoid notifying them to resume on deactivation.
                 try? AVAudioSession.sharedInstance().setActive(false)
             }

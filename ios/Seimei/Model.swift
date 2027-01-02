@@ -1511,21 +1511,29 @@ final class Model {
     }
 
     private func publishLogs() {
+        var changed = false
         let chatId = ObjectIdentifier(chatLog)
         if publishedChatLogId != chatId || publishedChatRevision != chatLog.revision {
             publishedChatLogId = chatId
             publishedChatRevision = chatLog.revision
             chatItemsVersion &+= 1
+            changed = true
         }
         let trajId = ObjectIdentifier(trajLog)
         if publishedTrajLogId != trajId || publishedTrajRevision != trajLog.revision {
             publishedTrajLogId = trajId
             publishedTrajRevision = trajLog.revision
             trajectoryItemsVersion &+= 1
+            changed = true
         }
         let nextWaiting = chatLog.waitingApprovals
-        if waitingApprovals != nextWaiting { waitingApprovals = nextWaiting }
-        syncLiveActivity()
+        if waitingApprovals != nextWaiting {
+            waitingApprovals = nextWaiting
+            changed = true
+        }
+        if changed {
+            syncLiveActivity()
+        }
     }
 
     private func publishDetailLog() {
@@ -1638,6 +1646,7 @@ final class Model {
             }
         } else {
             mainCache = ConversationCache()
+            syncLiveActivity()
         }
     }
 
@@ -1793,6 +1802,9 @@ final class Model {
         }
         _ = cache.chatLog.drainUpdates()
         trimCacheIfNeeded(cache)
+        if cache === mainCache {
+            syncLiveActivity()
+        }
     }
 
     private func applyStateToCache(_ st: [String: Any], cache: ConversationCache) {
@@ -1812,6 +1824,9 @@ final class Model {
                 _ = cache.chatLog.drainUpdates()
                 cache.waitingApprovals = cache.chatLog.waitingApprovals
             }
+        }
+        if cache === mainCache {
+            syncLiveActivity()
         }
     }
 
@@ -3878,7 +3893,7 @@ final class Model {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.backgroundKeepAlive.isActive {
-                    self.backgroundKeepAlive.ensurePlaying()
+                    await self.backgroundKeepAlive.ensurePlayingAsync()
                 }
                 if !self.backgroundKeepAlive.isPlaying {
                     if self.liveActivity.hasPendingCompletion {
