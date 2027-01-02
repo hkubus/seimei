@@ -20,8 +20,6 @@ pub mod x11;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::AsRawFd;
-#[cfg(target_os = "linux")]
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -1024,16 +1022,6 @@ impl A11yWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Keep C-level GLib/AT-SPI warnings from filling the pipe, and stop the helper with seimei.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         let mut child = cmd.spawn().map_err(|e| format!("python3: {e}"))?;
         let stdin = child.stdin.take().ok_or("a11y helper stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("a11y helper stdout")?);
@@ -1106,9 +1094,12 @@ impl A11yWorker {
                 }
                 return Err(format!("a11y helper poll: {err}"));
             }
-            let eof = match self.stdout.fill_buf() {
-                Ok(buf) => buf.is_empty(),
-                Err(e) => return Err(format!("a11y helper: {e}")),
+            let eof = loop {
+                match self.stdout.fill_buf() {
+                    Ok(buf) => break buf.is_empty(),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("a11y helper: {e}")),
+                }
             };
             if eof {
                 let msg = self.describe_exit("a11y helper exited");

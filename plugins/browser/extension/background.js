@@ -202,6 +202,7 @@ async function fitShot(data) {
         if (mime === 'image/jpeg') { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h); }
         ctx.drawImage(img, 0, 0, w, h);
         out = canvas.toDataURL(mime, quality);
+        if (!out.startsWith('data:' + mime + ';base64,')) throw new Error('canvas encode failed');
       }
       last = { data: out, kind: mime === 'image/png' ? 'png' : 'jpeg', scale };
       if (out.length <= SHOT_MAX) break;
@@ -425,10 +426,10 @@ const OPS = {
     let fit;
     try {
       fit = await fitShot(data);
-    } catch (e) {
+    } catch {
       // Local re-encoding failed (for example a canvas over the size limit): fall back to capture scales.
       const ladder = [
-        ['png', 100, 1], ['jpeg', 90, 1], ['jpeg', 75, 1],
+        ['jpeg', 90, 1], ['jpeg', 75, 1],
         ['jpeg', 75, 0.7], ['jpeg', 70, 0.5], ['jpeg', 60, 0.35],
       ];
       let fallback = '';

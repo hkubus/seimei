@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -487,16 +487,31 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let port = self.forward.lock().unwrap().take();
+        let port = self.forward.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(port) = port {
             let args =
                 ["-s".to_string(), self.serial.clone(), "forward".into(), "--remove".into(), format!("tcp:{port}")];
-            let _ = std::process::Command::new("adb")
+            let Ok(mut child) = std::process::Command::new("adb")
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+            else {
+                return;
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
     }
 }
