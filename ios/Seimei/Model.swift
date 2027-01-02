@@ -631,6 +631,11 @@ final class Model {
         } else {
             trimDetailHistoryIfNeeded()
         }
+        if !AudioClipPlayer.shared.isPlaying {
+            Task.detached(priority: .utility) {
+                AudioClipPlayer.pruneCache()
+            }
+        }
         publishDetailLog()
         publishLogs()
     }
@@ -2275,25 +2280,35 @@ final class Model {
         let (data, _) = try await api.bytes("api/uploads/\(Api.escape(file.id))")
         let safeName = file.name.isEmpty ? file.id : URL(fileURLWithPath: file.name).lastPathComponent
         let url = URL.temporaryDirectory.appendingPathComponent(safeName)
-        try data.write(to: url, options: .atomic)
+        try await Task.detached(priority: .utility) {
+            try data.write(to: url, options: .atomic)
+        }.value
         return url
     }
 
     func cachedAudioURL(_ file: FileRef) async throws -> URL {
         let dir = AudioClipPlayer.cacheDirectory
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let ext = file.audioExtension ?? "audio"
         let safeId = file.id.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
         let dest = dir.appendingPathComponent("\(safeId.isEmpty ? "clip" : safeId).\(ext)")
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
-           let bytes = attrs[.size] as? NSNumber, bytes.int64Value > 0 {
-            return dest
-        }
+        let hit = await Task.detached(priority: .utility) { () -> Bool in
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+               let bytes = attrs[.size] as? NSNumber, bytes.int64Value > 0 {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: dest.path)
+                return true
+            }
+            return false
+        }.value
+        if hit { return dest }
         let (data, http) = try await api.bytes("api/uploads/\(Api.escape(file.id))")
         guard (200..<300).contains(http.statusCode) else {
             throw http.statusCode == 401 ? ApiError.unauthorized : ApiError.status(http.statusCode, "HTTP \(http.statusCode)")
         }
-        try data.write(to: dest, options: .atomic)
+        try await Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: dest, options: .atomic)
+            AudioClipPlayer.pruneCache(keeping: dest)
+        }.value
         return dest
     }
 
@@ -3622,7 +3637,9 @@ final class Model {
         let (data, response) = try await api.bytes("api/export")
         let suggested = response.suggestedFilename ?? "\(Brand.slug(brand))-export.jsonl.gz"
         let url = URL.temporaryDirectory.appendingPathComponent(suggested)
-        try data.write(to: url, options: .atomic)
+        try await Task.detached(priority: .utility) {
+            try data.write(to: url, options: .atomic)
+        }.value
         return url
     }
 

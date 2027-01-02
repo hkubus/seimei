@@ -4,14 +4,65 @@ import Observation
 import SeimeiKit
 import SwiftUI
 
+/// Serializes AVAudioSession and AVAudioPlayer XPC/init work off the main actor.
+enum AudioSessionQueue {
+    static let shared = DispatchQueue(label: "seimei.audio.session", qos: .userInitiated)
+
+    static func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            shared.async {
+                do {
+                    cont.resume(returning: try work())
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    static func run(_ work: @escaping @Sendable () -> Void) {
+        shared.async(execute: work)
+    }
+}
+
 /// Single-active inline audio player for audio file cards; auto-pauses any other playing card.
 @MainActor
 @Observable
 final class AudioClipPlayer {
     static let shared = AudioClipPlayer()
+    nonisolated static let maxCacheBytes: Int64 = 50 * 1024 * 1024
+    private static let maxTrackedMetadata = 128
 
-    static var cacheDirectory: URL {
+    nonisolated static var cacheDirectory: URL {
         URL.temporaryDirectory.appendingPathComponent("seimei-audio-cache", isDirectory: true)
+    }
+
+    /// Evicts oldest cached audio clips when the temp cache exceeds `maxCacheBytes`.
+    nonisolated static func pruneCache(keeping keepURL: URL? = nil) {
+        let fm = FileManager.default
+        let dir = cacheDirectory
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var entries: [(url: URL, size: Int64, mtime: Date)] = []
+        var total: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: keys),
+                  vals.isRegularFile == true else { continue }
+            let size = Int64(vals.fileSize ?? 0)
+            total += size
+            entries.append((url, size, vals.contentModificationDate ?? .distantPast))
+        }
+        guard total > maxCacheBytes else { return }
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries where total > maxCacheBytes {
+            if let keepURL, entry.url == keepURL { continue }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
     }
 
     private(set) var activeFileId: String?
@@ -87,11 +138,6 @@ final class AudioClipPlayer {
                 let localURL = try await model.cachedAudioURL(file)
                 guard !Task.isCancelled, self.activeFileId == file.id else { return }
 
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, mode: .default, options: [])
-                try session.setActive(true)
-
-                let audioPlayer = try AVAudioPlayer(contentsOf: localURL)
                 let fileId = file.id
                 let delegate = PlayerDelegate(
                     onFinish: { [weak self] in
@@ -105,10 +151,24 @@ final class AudioClipPlayer {
                         }
                     }
                 )
-                audioPlayer.delegate = delegate
-                audioPlayer.prepareToPlay()
+                let prepared = try await AudioSessionQueue.run {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playback, mode: .default, options: [])
+                    try session.setActive(true)
+                    let audioPlayer = try AVAudioPlayer(contentsOf: localURL)
+                    audioPlayer.delegate = delegate
+                    audioPlayer.prepareToPlay()
+                    return PreparedPlayer(player: audioPlayer, duration: audioPlayer.duration)
+                }
+                guard !Task.isCancelled, self.activeFileId == file.id else {
+                    prepared.player.stop()
+                    self.releaseSessionIfIdle()
+                    return
+                }
 
-                let total = audioPlayer.duration
+                let audioPlayer = prepared.player
+                let total = prepared.duration
+                self.trimMetadataIfNeeded(keeping: file.id)
                 self.durationsById[file.id] = total
                 let saved = self.positionsById[file.id] ?? 0
                 if saved > 0, total > 0, saved < total - 0.25 {
@@ -188,40 +248,77 @@ final class AudioClipPlayer {
         if clearCache {
             positionsById.removeAll()
             durationsById.removeAll()
-            try? FileManager.default.removeItem(at: Self.cacheDirectory)
+            let dir = Self.cacheDirectory
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: dir)
+            }
         }
         metaVersion &+= 1
     }
 
+    private func trimMetadataIfNeeded(keeping id: String) {
+        if positionsById.count > Self.maxTrackedMetadata {
+            let kept = positionsById[id]
+            positionsById.removeAll(keepingCapacity: true)
+            if let kept { positionsById[id] = kept }
+        }
+        if durationsById.count > Self.maxTrackedMetadata {
+            let kept = durationsById[id]
+            durationsById.removeAll(keepingCapacity: true)
+            if let kept { durationsById[id] = kept }
+        }
+    }
+
     private func resumeCurrent() {
-        guard let player, let id = activeFileId else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
-            try session.setActive(true)
-        } catch {
-            fail(fileId: id, message: "Couldn't activate audio; tap download.")
-            return
+        guard player != nil, let id = activeFileId else { return }
+        loadTask?.cancel()
+        isLoading = true
+        metaVersion &+= 1
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await AudioSessionQueue.run {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playback, mode: .default, options: [])
+                    try session.setActive(true)
+                }
+            } catch {
+                if self.activeFileId == id {
+                    self.fail(fileId: id, message: "Couldn't activate audio; tap download.")
+                }
+                return
+            }
+            guard !Task.isCancelled, self.activeFileId == id, let player = self.player else {
+                self.releaseSessionIfIdle()
+                return
+            }
+            if player.duration > 0, player.currentTime >= player.duration - 0.1 {
+                player.currentTime = 0
+                self.positionsById[id] = 0
+            }
+            guard player.play() else {
+                self.fail(fileId: id, message: "Couldn't resume playback; tap download.")
+                return
+            }
+            self.errorFileId = nil
+            self.errorMessage = nil
+            self.isLoading = false
+            self.isPlaying = true
+            self.currentTime = player.currentTime
+            self.metaVersion &+= 1
+            self.installObservers()
+            self.startTicker()
         }
-        if player.duration > 0, player.currentTime >= player.duration - 0.1 {
-            player.currentTime = 0
-            positionsById[id] = 0
-        }
-        guard player.play() else {
-            fail(fileId: id, message: "Couldn't resume playback; tap download.")
-            return
-        }
-        errorFileId = nil
-        errorMessage = nil
-        isPlaying = true
-        currentTime = player.currentTime
-        installObservers()
-        startTicker()
     }
 
     private func handleDidFinish(fileId: String) {
         guard activeFileId == fileId else { return }
         stopTicker()
+        // Release decoded AVAudioPlayer buffers once playback finishes; re-tapping reloads from local cache.
+        player?.stop()
+        player = nil
+        delegateBox = nil
+        removeObservers()
         isPlaying = false
         currentTime = 0
         positionsById[fileId] = 0
@@ -272,7 +369,9 @@ final class AudioClipPlayer {
         if onSessionRelease?() == true {
             return
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioSessionQueue.run {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func installObservers() {
@@ -316,7 +415,12 @@ final class AudioClipPlayer {
         observers.removeAll()
     }
 
-    private final class PlayerDelegate: NSObject, AVAudioPlayerDelegate {
+    private struct PreparedPlayer: @unchecked Sendable {
+        let player: AVAudioPlayer
+        let duration: TimeInterval
+    }
+
+    private final class PlayerDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         private let onFinish: @Sendable () -> Void
         private let onDecodeError: @Sendable () -> Void
 

@@ -6,12 +6,10 @@ import Foundation
 @MainActor
 final class BackgroundKeepAlive {
     static let maxDuration: TimeInterval = 60 * 60
-    /// Non-zero volume paired with a -90 dBFS infrasonic wave keeps CoreAudio rendering without audible output.
-    private static let playbackVolume: Float = 0.5
 
     private(set) var isActive = false
-    var isPlaying: Bool { isActive && player?.isPlaying == true }
-    private var player: AVAudioPlayer?
+    var isPlaying: Bool { isActive && engine.isPlaying }
+    private let engine = Engine()
     private var timeoutTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
 
@@ -24,22 +22,21 @@ final class BackgroundKeepAlive {
             }
             return
         }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try configureAndActivateSession(session)
-            let audioPlayer = try makePlayer()
-            guard audioPlayer.play() else {
-                try? session.setActive(false)
-                return
+        isActive = true
+        installObservers()
+        if armTimeout {
+            scheduleTimeout(onTimeout: onTimeout)
+        }
+        let preserveClip = AudioClipPlayer.shared.isPlaying
+        let engine = self.engine
+        AudioSessionQueue.run { [weak self] in
+            let ok = engine.start(preserveClipSession: preserveClip)
+            if !ok {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.stop()
+                }
             }
-            player = audioPlayer
-            isActive = true
-            installObservers()
-            if armTimeout {
-                scheduleTimeout(onTimeout: onTimeout)
-            }
-        } catch {
-            stop()
         }
     }
 
@@ -64,19 +61,10 @@ final class BackgroundKeepAlive {
     /// Re-activates the audio session and restarts the silent player if iOS paused or invalidated it.
     func ensurePlaying() {
         guard isActive else { return }
-        if let player, player.isPlaying { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try configureAndActivateSession(session)
-            if let existing = player {
-                if existing.play() { return }
-            }
-            let fresh = try makePlayer()
-            if fresh.play() {
-                player = fresh
-            }
-        } catch {
-            // Keep isActive true so interruption-end or the next sync tick can resume playback.
+        let preserveClip = AudioClipPlayer.shared.isPlaying
+        let engine = self.engine
+        AudioSessionQueue.run {
+            engine.ensurePlaying(preserveClipSession: preserveClip)
         }
     }
 
@@ -87,43 +75,22 @@ final class BackgroundKeepAlive {
             NotificationCenter.default.removeObserver(observer)
         }
         observers.removeAll()
-        player?.stop()
-        player = nil
         let wasActive = isActive
         isActive = false
-        if wasActive && !AudioClipPlayer.shared.isPlaying {
-            // Mix-with-others never interrupts other apps, so avoid notifying them to resume on deactivation.
-            try? AVAudioSession.sharedInstance().setActive(false)
+        let shouldDeactivate = wasActive && !AudioClipPlayer.shared.isPlaying
+        let engine = self.engine
+        AudioSessionQueue.run {
+            engine.stop(deactivateSession: shouldDeactivate)
         }
     }
 
     /// Restores silent mixed playback after an inline audio clip pauses or finishes.
     func restoreSessionAfterClip() {
         guard isActive else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-            ensurePlaying()
-        } catch {
-            // Keep isActive true so interruption-end or the next sync tick can recover.
+        let engine = self.engine
+        AudioSessionQueue.run {
+            engine.restoreAfterClip()
         }
-    }
-
-    private func configureAndActivateSession(_ session: AVAudioSession) throws {
-        // Keep an active inline audio clip's non-mixing playback session intact while it plays.
-        if !AudioClipPlayer.shared.isPlaying {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        }
-        try session.setActive(true)
-    }
-
-    private func makePlayer() throws -> AVAudioPlayer {
-        let audioPlayer = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
-        audioPlayer.numberOfLoops = -1
-        audioPlayer.volume = Self.playbackVolume
-        audioPlayer.prepareToPlay()
-        return audioPlayer
     }
 
     private func scheduleTimeout(onTimeout: (@MainActor () -> Void)?) {
@@ -166,7 +133,7 @@ final class BackgroundKeepAlive {
             let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
             Task { @MainActor [weak self] in
                 guard let self, self.isActive else { return }
-                if reason == .oldDeviceUnavailable || self.player?.isPlaying != true {
+                if reason == .oldDeviceUnavailable || !self.engine.isPlaying {
                     self.ensurePlaying()
                 }
             }
@@ -179,50 +146,155 @@ final class BackgroundKeepAlive {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive else { return }
-                self.player = nil
-                self.ensurePlaying()
+                let preserveClip = AudioClipPlayer.shared.isPlaying
+                let engine = self.engine
+                AudioSessionQueue.run {
+                    engine.resetAndRestart(preserveClipSession: preserveClip)
+                }
             }
         }
 
         observers = [interruption, routeChange, mediaReset]
     }
 
-    /// One second of 44.1 kHz, 16-bit, mono infrasonic 10 Hz PCM at 2 LSB amplitude (-84 dBFS raw, -90 dBFS at 0.5 volume).
-    /// Non-zero samples prevent iOS from treating the buffer as pure digital silence and suspending the audio assertion.
-    private static let silentWavData: Data = {
-        let sampleRate: UInt32 = 44_100
-        let channels: UInt16 = 1
-        let bitsPerSample: UInt16 = 16
-        let sampleCount = Int(sampleRate)
-        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
-        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
-        let dataSize: UInt32 = byteRate
-        let riffSize: UInt32 = 36 + dataSize
+    /// Runs AVAudioSession XPC, WAV synthesis, and AVAudioPlayer lifecycle solely on `AudioSessionQueue.shared`.
+    private final class Engine: @unchecked Sendable {
+        /// Non-zero volume paired with a -90 dBFS infrasonic wave keeps CoreAudio rendering without audible output.
+        private static let playbackVolume: Float = 0.5
+        private let stateLock = NSLock()
+        private var player: AVAudioPlayer?
 
-        var data = Data(capacity: Int(44 + dataSize))
-        func appendLE<T: FixedWidthInteger>(_ value: T) {
-            var le = value.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        var isPlaying: Bool {
+            stateLock.lock()
+            let playing = player?.isPlaying == true
+            stateLock.unlock()
+            return playing
         }
-        data.append(contentsOf: "RIFF".utf8)
-        appendLE(riffSize)
-        data.append(contentsOf: "WAVE".utf8)
-        data.append(contentsOf: "fmt ".utf8)
-        appendLE(UInt32(16))
-        appendLE(UInt16(1))
-        appendLE(channels)
-        appendLE(sampleRate)
-        appendLE(byteRate)
-        appendLE(blockAlign)
-        appendLE(bitsPerSample)
-        data.append(contentsOf: "data".utf8)
-        appendLE(dataSize)
-        // Ten full cycles in one second meet cleanly at zero so looping produces no click.
-        let step = (2.0 * Double.pi * 10.0) / Double(sampleCount)
-        for i in 0..<sampleCount {
-            let sample = Int16((sin(step * Double(i)) * 2.0).rounded())
-            appendLE(sample)
+
+        func start(preserveClipSession: Bool) -> Bool {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try configureAndActivateSession(session, preserveClipSession: preserveClipSession)
+                let audioPlayer = try makePlayer()
+                guard audioPlayer.play() else {
+                    try? session.setActive(false)
+                    return false
+                }
+                stateLock.lock()
+                player = audioPlayer
+                stateLock.unlock()
+                return true
+            } catch {
+                stop(deactivateSession: !preserveClipSession)
+                return false
+            }
         }
-        return data
-    }()
+
+        func ensurePlaying(preserveClipSession: Bool) {
+            stateLock.lock()
+            let existing = player
+            stateLock.unlock()
+            if let existing, existing.isPlaying { return }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try configureAndActivateSession(session, preserveClipSession: preserveClipSession)
+                if let existing, existing.play() {
+                    return
+                }
+                let fresh = try makePlayer()
+                if fresh.play() {
+                    stateLock.lock()
+                    player = fresh
+                    stateLock.unlock()
+                }
+            } catch {
+                // Keep active state so interruption-end or the next sync tick can resume playback.
+            }
+        }
+
+        func restoreAfterClip() {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                ensurePlaying(preserveClipSession: false)
+            } catch {
+                // Keep active state so interruption-end or the next sync tick can recover.
+            }
+        }
+
+        func resetAndRestart(preserveClipSession: Bool) {
+            stateLock.lock()
+            player = nil
+            stateLock.unlock()
+            ensurePlaying(preserveClipSession: preserveClipSession)
+        }
+
+        func stop(deactivateSession: Bool) {
+            stateLock.lock()
+            let current = player
+            player = nil
+            stateLock.unlock()
+            current?.stop()
+            if deactivateSession {
+                // Mix-with-others never interrupts other apps, so avoid notifying them to resume on deactivation.
+                try? AVAudioSession.sharedInstance().setActive(false)
+            }
+        }
+
+        private func configureAndActivateSession(_ session: AVAudioSession, preserveClipSession: Bool) throws {
+            // Keep an active inline audio clip's non-mixing playback session intact while it plays.
+            if !preserveClipSession {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            try session.setActive(true)
+        }
+
+        private func makePlayer() throws -> AVAudioPlayer {
+            let audioPlayer = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
+            audioPlayer.numberOfLoops = -1
+            audioPlayer.volume = Self.playbackVolume
+            audioPlayer.prepareToPlay()
+            return audioPlayer
+        }
+
+        /// One second of 44.1 kHz, 16-bit, mono infrasonic 10 Hz PCM at 2 LSB amplitude (-84 dBFS raw, -90 dBFS at 0.5 volume).
+        /// Non-zero samples prevent iOS from treating the buffer as pure digital silence and suspending the audio assertion.
+        private static let silentWavData: Data = {
+            let sampleRate: UInt32 = 44_100
+            let channels: UInt16 = 1
+            let bitsPerSample: UInt16 = 16
+            let sampleCount = Int(sampleRate)
+            let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+            let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+            let dataSize: UInt32 = byteRate
+            let riffSize: UInt32 = 36 + dataSize
+
+            var data = Data(capacity: Int(44 + dataSize))
+            func appendLE<T: FixedWidthInteger>(_ value: T) {
+                var le = value.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            data.append(contentsOf: "RIFF".utf8)
+            appendLE(riffSize)
+            data.append(contentsOf: "WAVE".utf8)
+            data.append(contentsOf: "fmt ".utf8)
+            appendLE(UInt32(16))
+            appendLE(UInt16(1))
+            appendLE(channels)
+            appendLE(sampleRate)
+            appendLE(byteRate)
+            appendLE(blockAlign)
+            appendLE(bitsPerSample)
+            data.append(contentsOf: "data".utf8)
+            appendLE(dataSize)
+            // Ten full cycles in one second meet cleanly at zero so looping produces no click.
+            let step = (2.0 * Double.pi * 10.0) / Double(sampleCount)
+            for i in 0..<sampleCount {
+                let sample = Int16((sin(step * Double(i)) * 2.0).rounded())
+                appendLE(sample)
+            }
+            return data
+        }()
+    }
 }
