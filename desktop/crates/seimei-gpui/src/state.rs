@@ -100,6 +100,7 @@ pub struct ThreadChatCache {
     pub live_streams: Vec<(String, LiveStream)>,
     pub pending_messages: Vec<PendingMessage>,
     pub has_more: bool,
+    pub contiguous_floor: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub struct DetailPageState {
     pub missed: usize,
     pub loading_earlier: bool,
     pub has_more: bool,
+    pub contiguous_floor: Option<u64>,
     pub stop_pending: bool,
     pub laptop_confirm_pending: bool,
     pub expanded_timestamps: HashSet<String>,
@@ -175,6 +177,7 @@ impl DetailPageState {
             missed: 0,
             loading_earlier: false,
             has_more: true,
+            contiguous_floor: None,
             stop_pending: false,
             laptop_confirm_pending: false,
             expanded_timestamps: HashSet::new(),
@@ -376,6 +379,7 @@ pub struct UiState {
     pub live_streams: Vec<(String, LiveStream)>,
     pub chat_loading_earlier: bool,
     pub chat_has_more: bool,
+    pub chat_contiguous_floor: Option<u64>,
     pub chat_pinned: bool,
     pub chat_missed: usize,
     pub offscreen_ping: Option<OffscreenPing>,
@@ -552,6 +556,7 @@ impl Default for UiState {
             live_streams: Vec::new(),
             chat_loading_earlier: false,
             chat_has_more: true,
+            chat_contiguous_floor: None,
             chat_pinned: true,
             chat_missed: 0,
             offscreen_ping: None,
@@ -711,7 +716,12 @@ impl UiState {
 
     /// Parks a thread cache under the LRU cap, trimming its tail and evicting the oldest entry if full.
     pub fn cache_thread(&mut self, tid: String, mut cache: ThreadChatCache) -> Option<String> {
-        if trim_events_tail(&mut cache.events, MAX_RETAINED_EVENTS, &self.approval_outcomes) {
+        if trim_events_tail(
+            &mut cache.events,
+            MAX_RETAINED_EVENTS,
+            &self.approval_outcomes,
+            &mut cache.contiguous_floor,
+        ) {
             cache.has_more = true;
         }
         self.thread_caches.insert(tid.clone(), cache);
@@ -785,11 +795,13 @@ impl UiState {
 }
 
 /// Trims `events` to its newest `max_len` entries while preserving any unsettled approval cards from the prefix.
+/// Updates `contiguous_floor` to the first numeric id of the kept tail when older events are dropped.
 /// Returns true when at least one older event was dropped.
 pub fn trim_events_tail(
     events: &mut Vec<EventRecord>,
     max_len: usize,
     approval_outcomes: &HashMap<String, Value>,
+    contiguous_floor: &mut Option<u64>,
 ) -> bool {
     if events.len() <= max_len {
         return false;
@@ -808,11 +820,63 @@ pub fn trim_events_tail(
         }
     }
     events.drain(..drop_count);
-    if !open_approvals.is_empty() {
+    let tail_floor = events.iter().filter(|e| e.id > 0).map(|e| e.id).min();
+    if let Some(floor) = tail_floor {
+        let next_floor = contiguous_floor.map_or(floor, |prev| prev.max(floor));
+        if open_approvals.is_empty() {
+            // Keep an existing floor when a previously pinned approval remains before the contiguous tail.
+            *contiguous_floor = contiguous_floor.filter(|&prev| prev > floor);
+        } else {
+            *contiguous_floor = Some(next_floor);
+            open_approvals.append(events);
+            *events = open_approvals;
+        }
+    } else if !open_approvals.is_empty() {
         open_approvals.append(events);
         *events = open_approvals;
+    } else {
+        *contiguous_floor = None;
     }
     true
+}
+
+/// Computes the `before` cursor for loading earlier events without letting a pinned older approval skip the gap.
+pub fn earlier_before_cursor(events: &[EventRecord], contiguous_floor: Option<u64>) -> Option<u64> {
+    let min_id = events.iter().filter(|e| e.id > 0).map(|e| e.id).min();
+    match (contiguous_floor, min_id) {
+        (Some(floor), Some(min)) if floor > min => Some(floor),
+        (_, Some(min)) => Some(min),
+        (Some(floor), None) if floor > 0 => Some(floor),
+        _ => None,
+    }
+}
+
+/// Merges an older history page into `existing`, deduplicating and sorting by numeric id.
+/// Advances `contiguous_floor` downward as the gap behind pinned approvals closes.
+pub fn merge_earlier_events(
+    existing: &mut Vec<EventRecord>,
+    fetched: Vec<EventRecord>,
+    contiguous_floor: &mut Option<u64>,
+) -> (usize, Option<u64>) {
+    let fetched_min = fetched.iter().filter(|e| e.id > 0).map(|e| e.id).min();
+    let existing_ids: HashSet<u64> = existing.iter().filter(|e| e.id > 0).map(|e| e.id).collect();
+    let mut added: Vec<EventRecord> =
+        fetched.into_iter().filter(|e| e.id == 0 || !existing_ids.contains(&e.id)).collect();
+    let added_count = added.len();
+    if let Some(fmin) = fetched_min {
+        *contiguous_floor = Some(contiguous_floor.map_or(fmin, |cur| cur.min(fmin)));
+    }
+    if added_count > 0 {
+        added.append(existing);
+        *existing = added;
+        existing.sort_by_key(|e| if e.id == 0 { (1u8, u64::MAX) } else { (0u8, e.id) });
+    }
+    if let (Some(floor), Some(min_id)) = (*contiguous_floor, existing.iter().filter(|e| e.id > 0).map(|e| e.id).min())
+        && floor <= min_id
+    {
+        *contiguous_floor = None;
+    }
+    (added_count, fetched_min)
 }
 
 /// Returns true when a positive Unix-seconds expiry timestamp has elapsed at `now`.
@@ -843,13 +907,73 @@ mod tests {
             events.push(mk_event(id, "assistant"));
         }
 
-        assert!(trim_events_tail(&mut events, 5, &outcomes));
+        let mut floor = None;
+        assert!(trim_events_tail(&mut events, 5, &outcomes, &mut floor));
         let ids: Vec<u64> = events.iter().map(|e| e.id).collect();
         // Unsettled approval id=1 is retained alongside the 5 newest events (16..=20); settled id=2 is dropped.
         assert_eq!(ids, vec![1, 16, 17, 18, 19, 20]);
+        assert_eq!(floor, Some(16));
+        assert_eq!(earlier_before_cursor(&events, floor), Some(16));
 
         // Under the cap, nothing is dropped.
-        assert!(!trim_events_tail(&mut events, 10, &outcomes));
+        assert!(!trim_events_tail(&mut events, 10, &outcomes, &mut floor));
+    }
+
+    #[test]
+    fn earlier_pagination_after_trim_with_pinned_approval_merges_without_gaps() {
+        let outcomes = HashMap::new();
+        let mut events: Vec<EventRecord> = (1..=60)
+            .map(|id| {
+                if id == 5 {
+                    EventRecord::from_value(json!({"id": 5, "type": "approval", "aid": "open-5"})).unwrap()
+                } else {
+                    mk_event(id, "assistant")
+                }
+            })
+            .collect();
+
+        let mut floor = None;
+        assert!(trim_events_tail(&mut events, 10, &outcomes, &mut floor));
+        // Tail is 51..=60 with pinned approval id=5 ahead of it; cursor must stay at 51, not 5.
+        assert_eq!(floor, Some(51));
+        assert_eq!(earlier_before_cursor(&events, floor), Some(51));
+
+        // First earlier page (26..=50) merges in order and moves cursor down to 26.
+        let page1: Vec<EventRecord> = (26..=50).map(|id| mk_event(id, "assistant")).collect();
+        let (added1, min1) = merge_earlier_events(&mut events, page1, &mut floor);
+        assert_eq!((added1, min1), (25, Some(26)));
+        assert_eq!(floor, Some(26));
+        assert_eq!(earlier_before_cursor(&events, floor), Some(26));
+
+        // Second earlier page (1..=25) deduplicates pinned id=5 and closes the gap completely.
+        let page2: Vec<EventRecord> = (1..=25)
+            .map(|id| {
+                if id == 5 {
+                    EventRecord::from_value(json!({"id": 5, "type": "approval", "aid": "open-5"})).unwrap()
+                } else {
+                    mk_event(id, "assistant")
+                }
+            })
+            .collect();
+        let (added2, min2) = merge_earlier_events(&mut events, page2, &mut floor);
+        assert_eq!((added2, min2), (24, Some(1)));
+        assert_eq!(floor, None);
+        assert_eq!(earlier_before_cursor(&events, floor), Some(1));
+        let ids: Vec<u64> = events.iter().map(|e| e.id).collect();
+        assert_eq!(ids, (1..=60).collect::<Vec<u64>>());
+
+        // Settling one of two pinned approvals and trimming it away keeps the floor while the second pin remains.
+        let mut two_pins: Vec<EventRecord> = vec![
+            EventRecord::from_value(json!({"id": 5, "type": "approval", "aid": "open-5"})).unwrap(),
+            EventRecord::from_value(json!({"id": 15, "type": "approval", "aid": "open-15"})).unwrap(),
+        ];
+        two_pins.extend((51..=60).map(|id| mk_event(id, "assistant")));
+        let mut outcomes2 = HashMap::new();
+        outcomes2.insert("open-5".to_string(), json!({"decision": "allow"}));
+        let mut floor2 = Some(51);
+        assert!(trim_events_tail(&mut two_pins, 11, &outcomes2, &mut floor2));
+        assert_eq!(floor2, Some(51));
+        assert_eq!(earlier_before_cursor(&two_pins, floor2), Some(51));
     }
 
     #[test]

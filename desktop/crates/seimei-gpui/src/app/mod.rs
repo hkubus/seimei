@@ -1249,6 +1249,7 @@ impl SeimeiApp {
         self.state.events.clear();
         self.state.events_rev = self.state.events_rev.wrapping_add(1);
         self.state.last_id = 0;
+        self.state.chat_contiguous_floor = None;
         self.state.live_main.clear();
         self.state.live_streams.clear();
         self.state.pending_messages.clear();
@@ -1347,6 +1348,7 @@ impl SeimeiApp {
             self.state.last_id = cached.last().map(|e| e.id).unwrap_or(0);
             self.last_id_atomic.store(self.state.last_id, Ordering::SeqCst);
             self.state.events = cached;
+            self.state.chat_contiguous_floor = None;
             self.state.events_rev = self.state.events_rev.wrapping_add(1);
             self.prefetch_media(cached_imgs, cx);
             self.scroll_chat_to_bottom_soon(cx);
@@ -1418,6 +1420,7 @@ impl SeimeiApp {
         // Guard against clobbering newer SSE snapshots or tab-triggered fetches that arrived first.
         if let Some(t) = tasks
             && !self.sse_tasks_received
+            && self.state.tasks.is_none()
         {
             self.apply_tasks_snapshot(t, cx);
         }
@@ -1478,15 +1481,18 @@ impl SeimeiApp {
                     let mut merged = hist.events;
                     merged.extend(newer_live);
                     let final_last = merged.last().map(|e| e.id).unwrap_or(hist.last).max(hist.last);
+                    let mut floor = None;
                     let trimmed = crate::state::trim_events_tail(
                         &mut merged,
                         crate::state::MAX_RETAINED_EVENTS,
                         &self.state.approval_outcomes,
+                        &mut floor,
                     );
                     if trimmed {
                         self.state.chat_has_more = true;
                     }
                     self.state.events = merged;
+                    self.state.chat_contiguous_floor = floor;
                     self.state.events_rev = self.state.events_rev.wrapping_add(1);
                     self.state.last_id = final_last;
                     self.last_id_atomic.store(final_last, Ordering::SeqCst);
@@ -1705,12 +1711,13 @@ impl SeimeiApp {
     fn handle_stream_event(&mut self, ev: StreamEvent, cx: &mut Context<Self>) -> bool {
         match ev {
             StreamEvent::Reset => {
-                self.last_id_atomic.store(0, Ordering::SeqCst);
+                // stream.rs already zeroes and advances last_id_atomic on the reader task.
                 self.state.main_cache.events.clear();
                 self.state.main_cache.last_id = 0;
                 self.state.main_cache.live_main.clear();
                 self.state.main_cache.live_streams.clear();
                 self.state.main_cache.has_more = true;
+                self.state.main_cache.contiguous_floor = None;
                 if self.state.active_thread.is_none() {
                     self.state.events.clear();
                     self.state.events_rev = self.state.events_rev.wrapping_add(1);
@@ -1718,6 +1725,7 @@ impl SeimeiApp {
                     self.state.live_main.clear();
                     self.state.live_streams.clear();
                     self.state.chat_has_more = true;
+                    self.state.chat_contiguous_floor = None;
                     self.state.chat_missed = 0;
                     self.state.offscreen_ping = None;
                     self.state.approval_outcomes.clear();
@@ -1763,6 +1771,7 @@ impl SeimeiApp {
                         &mut self.state.main_cache.events,
                         crate::state::MAX_RETAINED_EVENTS,
                         &self.state.approval_outcomes,
+                        &mut self.state.main_cache.contiguous_floor,
                     ) {
                         self.state.main_cache.has_more = true;
                     }
@@ -1800,7 +1809,12 @@ impl SeimeiApp {
                 } else {
                     crate::state::MAX_SCROLLBACK_EVENTS
                 };
-                if crate::state::trim_events_tail(&mut self.state.events, cap, &self.state.approval_outcomes) {
+                if crate::state::trim_events_tail(
+                    &mut self.state.events,
+                    cap,
+                    &self.state.approval_outcomes,
+                    &mut self.state.chat_contiguous_floor,
+                ) {
                     self.state.chat_has_more = true;
                 }
                 self.state.events_rev = self.state.events_rev.wrapping_add(1);
@@ -4945,11 +4959,23 @@ mod tests {
             assert!(app.approval_notes.contains_key("aid-2"));
             assert_eq!(app.state.last_id, 90);
 
+            // Simulate stream.rs already advancing last_id_atomic during the reset replay burst.
+            app.last_id_atomic.store(5500, Ordering::SeqCst);
             app.handle_stream_event(StreamEvent::Reset, cx);
             assert_eq!(app.state.last_id, 0);
-            assert_eq!(app.last_id_atomic.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                app.last_id_atomic.load(Ordering::SeqCst),
+                5500,
+                "UI thread must not overwrite last_id_atomic already advanced by stream.rs"
+            );
             assert!(app.state.events.is_empty());
             assert!(app.approval_notes.is_empty());
+
+            // Slow bootstrap metadata must not overwrite tasks already loaded by tab entry or refresh.
+            app.sse_tasks_received = false;
+            app.state.tasks = Some(serde_json::json!({"source": "fresh"}));
+            app.apply_bootstrap_metadata((None, Some(serde_json::json!({"source": "stale"})), None, None, None), cx);
+            assert_eq!(app.state.tasks, Some(serde_json::json!({"source": "fresh"})));
 
             let replayed = EventRecord::from_value(serde_json::json!({
                 "id": 5,
@@ -4961,6 +4987,13 @@ mod tests {
             assert_eq!(app.state.last_id, 5);
             assert_eq!(app.state.events.len(), 1);
             assert_eq!(app.state.events[0].text.as_deref(), Some("after reset"));
+
+            // Direct detail-to-detail switch flushes prior dirty page cache before replacing `state.detail`.
+            app.open_worker_detail("w1".into(), cx);
+            app.mark_page_cache_dirty("worker:w1".into(), cx);
+            assert!(app.dirty_page_caches.contains("worker:w1"));
+            app.open_worker_detail("w2".into(), cx);
+            assert!(!app.dirty_page_caches.contains("worker:w1"));
         });
 
         drop(win);

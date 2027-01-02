@@ -1,7 +1,7 @@
 //! Workers, user sessions, side threads, and `#spage` detail page actions on SeimeiApp.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -357,11 +357,12 @@ fn merge_worker_thread_events(existing: &mut Vec<EventRecord>, incoming: Vec<Eve
     changed
 }
 
+#[cfg(test)]
 fn prepend_earlier_events(existing: &mut Vec<EventRecord>, older: Vec<EventRecord>) -> usize {
     if older.is_empty() {
         return 0;
     }
-    let have: HashSet<u64> = existing.iter().filter(|e| e.id > 0).map(|e| e.id).collect();
+    let have: std::collections::HashSet<u64> = existing.iter().filter(|e| e.id > 0).map(|e| e.id).collect();
     let mut added: Vec<EventRecord> = older.into_iter().filter(|e| e.id == 0 || !have.contains(&e.id)).collect();
     let count = added.len();
     if count == 0 {
@@ -499,6 +500,7 @@ impl SeimeiApp {
             live_streams: std::mem::take(&mut self.state.live_streams),
             pending_messages: std::mem::take(&mut self.state.pending_messages),
             has_more: self.state.chat_has_more,
+            contiguous_floor: self.state.chat_contiguous_floor,
         };
         if let Some(prev_tid) = self.state.active_thread.clone() {
             self.flush_eviction_candidate_if_dirty(&prev_tid);
@@ -508,6 +510,7 @@ impl SeimeiApp {
                 &mut snapshot.events,
                 crate::state::MAX_RETAINED_EVENTS,
                 &self.state.approval_outcomes,
+                &mut snapshot.contiguous_floor,
             ) {
                 snapshot.has_more = true;
             }
@@ -585,6 +588,7 @@ impl SeimeiApp {
                             live_streams: Vec::new(),
                             pending_messages: Vec::new(),
                             has_more,
+                            contiguous_floor: None,
                         }
                     } else {
                         ThreadChatCache { has_more: true, ..Default::default() }
@@ -601,6 +605,7 @@ impl SeimeiApp {
             self.state.live_streams = next.live_streams;
             self.state.pending_messages = next.pending_messages;
             self.state.chat_has_more = next.has_more;
+            self.state.chat_contiguous_floor = next.contiguous_floor;
             self.state.active_thread = target.clone();
             self.state.events_rev = self.state.events_rev.wrapping_add(1);
             self.restore_chat_draft(cx);
@@ -717,8 +722,10 @@ impl SeimeiApp {
             self.state.live_streams.clear();
             self.state.chat_missed = 0;
             self.state.offscreen_ping = None;
+            self.state.chat_contiguous_floor = None;
             self.state.events = incoming;
         } else if is_switch && after_cursor.is_none() {
+            self.state.chat_contiguous_floor = None;
             self.state.events = incoming;
         } else {
             merge_worker_thread_events(&mut self.state.events, incoming);
@@ -728,7 +735,12 @@ impl SeimeiApp {
         } else {
             crate::state::MAX_SCROLLBACK_EVENTS
         };
-        let trimmed = crate::state::trim_events_tail(&mut self.state.events, cap, &self.state.approval_outcomes);
+        let trimmed = crate::state::trim_events_tail(
+            &mut self.state.events,
+            cap,
+            &self.state.approval_outcomes,
+            &mut self.state.chat_contiguous_floor,
+        );
         let ev_last = last_numeric_event_id(&self.state.events);
         let server_last = v["last"].as_u64().unwrap_or(0).max(ev_last);
         self.state.last_id = if reset_flag { server_last } else { server_last.max(self.state.last_id) };
@@ -795,7 +807,12 @@ impl SeimeiApp {
             } else {
                 crate::state::MAX_SCROLLBACK_EVENTS
             };
-            if crate::state::trim_events_tail(&mut self.state.events, cap, &self.state.approval_outcomes) {
+            if crate::state::trim_events_tail(
+                &mut self.state.events,
+                cap,
+                &self.state.approval_outcomes,
+                &mut self.state.chat_contiguous_floor,
+            ) {
                 self.state.chat_has_more = true;
             }
             self.state.events_rev = self.state.events_rev.wrapping_add(1);
@@ -829,6 +846,7 @@ impl SeimeiApp {
                 &mut entry.events,
                 crate::state::MAX_RETAINED_EVENTS,
                 &self.state.approval_outcomes,
+                &mut entry.contiguous_floor,
             ) {
                 entry.has_more = true;
             }
@@ -1185,7 +1203,12 @@ impl SeimeiApp {
             if merge_worker_thread_events(&mut detail.events, vec![ev_rec]) {
                 let cap =
                     if detail.pinned { crate::state::MAX_RETAINED_EVENTS } else { crate::state::MAX_SCROLLBACK_EVENTS };
-                if crate::state::trim_events_tail(&mut detail.events, cap, &self.state.approval_outcomes) {
+                if crate::state::trim_events_tail(
+                    &mut detail.events,
+                    cap,
+                    &self.state.approval_outcomes,
+                    &mut detail.contiguous_floor,
+                ) {
                     detail.has_more = true;
                 }
                 cache_changed = true;
@@ -1331,7 +1354,12 @@ impl SeimeiApp {
                     } else {
                         crate::state::MAX_SCROLLBACK_EVENTS
                     };
-                    if crate::state::trim_events_tail(&mut detail.events, cap, &app.state.approval_outcomes) {
+                    if crate::state::trim_events_tail(
+                        &mut detail.events,
+                        cap,
+                        &app.state.approval_outcomes,
+                        &mut detail.contiguous_floor,
+                    ) {
                         detail.has_more = true;
                     }
                     if detail.pinned {
@@ -1359,7 +1387,7 @@ impl SeimeiApp {
             if d.loading_earlier || !d.has_more || !matches!(d.kind, DetailKind::Worker(_)) {
                 return None;
             }
-            let fid = first_numeric_event_id(&d.events);
+            let fid = crate::state::earlier_before_cursor(&d.events, d.contiguous_floor).unwrap_or(0);
             if fid <= 1 {
                 d.has_more = false;
                 return None;
@@ -1395,9 +1423,11 @@ impl SeimeiApp {
                         && detail.kind == kind
                     {
                         detail.loading_earlier = false;
-                        let added = prepend_earlier_events(&mut detail.events, older);
-                        let new_first = first_numeric_event_id(&detail.events);
-                        detail.has_more = added > 0 && new_first > 1;
+                        let (added, fetched_min) =
+                            crate::state::merge_earlier_events(&mut detail.events, older, &mut detail.contiguous_floor);
+                        let next_cursor =
+                            crate::state::earlier_before_cursor(&detail.events, detail.contiguous_floor).unwrap_or(0);
+                        detail.has_more = added > 0 && fetched_min.unwrap_or(0) > 1 && next_cursor > 1;
                     }
                     if !imgs.is_empty() {
                         app.prefetch_media(imgs, cx);
@@ -1561,6 +1591,9 @@ impl SeimeiApp {
 
     pub fn open_worker_detail(&mut self, id: String, cx: &mut Context<Self>) {
         self.save_current_detail_draft(cx);
+        if let Some(key) = self.state.detail.as_ref().map(|d| detail_storage_key(&d.kind)) {
+            self.flush_dirty_page_key_async(&key);
+        }
         self.session_poll_task = None;
         self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
         let open_gen = self.state.detail_open_gen;
@@ -1635,12 +1668,14 @@ impl SeimeiApp {
                         if after_cursor.is_some() {
                             merge_worker_thread_events(&mut detail.events, events);
                         } else {
+                            detail.contiguous_floor = None;
                             detail.events = events;
                         }
                         let trimmed = crate::state::trim_events_tail(
                             &mut detail.events,
                             crate::state::MAX_RETAINED_EVENTS,
                             &app.state.approval_outcomes,
+                            &mut detail.contiguous_floor,
                         );
                         detail.has_more = trimmed || first_numeric_event_id(&detail.events) > 1;
                     }
@@ -1666,6 +1701,9 @@ impl SeimeiApp {
 
     pub fn open_session_detail(&mut self, pid: u64, cx: &mut Context<Self>) {
         self.save_current_detail_draft(cx);
+        if let Some(key) = self.state.detail.as_ref().map(|d| detail_storage_key(&d.kind)) {
+            self.flush_dirty_page_key_async(&key);
+        }
         self.session_poll_task = None;
         self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
         self.state.drawer_open = false;
@@ -1873,13 +1911,21 @@ impl SeimeiApp {
                             let updated = merge_session_events(&mut detail.events, incoming, is_reset);
 
                             detail.pinned = is_reset || pinned_now;
+                            if is_reset {
+                                detail.contiguous_floor = None;
+                            }
                             if is_reset || updated {
                                 let cap = if detail.pinned {
                                     crate::state::MAX_RETAINED_EVENTS
                                 } else {
                                     crate::state::MAX_SCROLLBACK_EVENTS
                                 };
-                                crate::state::trim_events_tail(&mut detail.events, cap, &app.state.approval_outcomes);
+                                crate::state::trim_events_tail(
+                                    &mut detail.events,
+                                    cap,
+                                    &app.state.approval_outcomes,
+                                    &mut detail.contiguous_floor,
+                                );
                             }
                             let should_scroll = if is_reset {
                                 detail.missed = 0;

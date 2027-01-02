@@ -1369,7 +1369,7 @@ impl SeimeiApp {
         if self.state.chat_loading_earlier || !self.state.chat_has_more {
             return;
         }
-        let first_id = self.state.events.iter().filter(|e| e.id > 0).map(|e| e.id).min();
+        let first_id = crate::state::earlier_before_cursor(&self.state.events, self.state.chat_contiguous_floor);
         let Some(before) = first_id.filter(|&id| id > 1) else {
             self.state.chat_has_more = false;
             cx.notify();
@@ -1408,17 +1408,16 @@ impl SeimeiApp {
                     let fetched_len = fetched.len();
                     app.record_approval_outcomes(&fetched);
                     let imgs = collect_event_images(&fetched);
-                    let existing_ids: HashSet<u64> =
-                        app.state.events.iter().filter(|e| e.id > 0).map(|e| e.id).collect();
-                    let mut older: Vec<EventRecord> =
-                        fetched.into_iter().filter(|e| e.id == 0 || !existing_ids.contains(&e.id)).collect();
-                    let new_first = older.iter().filter(|e| e.id > 0).map(|e| e.id).min().unwrap_or(1);
-                    if older.is_empty() || fetched_len < 200 || new_first <= 1 {
+                    let (added, fetched_min) = crate::state::merge_earlier_events(
+                        &mut app.state.events,
+                        fetched,
+                        &mut app.state.chat_contiguous_floor,
+                    );
+                    let new_first = fetched_min.unwrap_or(1);
+                    if added == 0 || fetched_len < 200 || new_first <= 1 {
                         app.state.chat_has_more = false;
                     }
-                    if !older.is_empty() {
-                        older.append(&mut app.state.events);
-                        app.state.events = older;
+                    if added > 0 {
                         app.state.events_rev = app.state.events_rev.wrapping_add(1);
                         if target_thread.is_none() && app.state.events.len() <= seimei_client::cache::KEEP_CHAT {
                             app.mark_chat_cache_dirty(cx);

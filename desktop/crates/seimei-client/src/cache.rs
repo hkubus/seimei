@@ -518,10 +518,17 @@ pub fn prune_disk_caches_with_limits(
             let name_str = name.to_string_lossy();
 
             let is_att_preview = sub == "media" && name_str.starts_with("att-preview-") && name_str.ends_with(".img");
-            let is_stale_tmp = (name_str.ends_with(".tmp") || name_str.ends_with(".part")) && age >= STALE_TEMP_AGE;
+            let is_tmp = name_str.ends_with(".tmp") || name_str.ends_with(".part");
             let drop_att = is_att_preview && (prune_all_att_previews || age >= STALE_TEMP_AGE);
 
-            if drop_att || is_stale_tmp || age >= max_age {
+            if is_tmp {
+                if age >= STALE_TEMP_AGE && fs::remove_file(&path).is_ok() {
+                    stats.removed_files += 1;
+                    stats.removed_bytes = stats.removed_bytes.saturating_add(size);
+                }
+                continue;
+            }
+            if drop_att || age >= max_age {
                 if fs::remove_file(&path).is_ok() {
                     stats.removed_files += 1;
                     stats.removed_bytes = stats.removed_bytes.saturating_add(size);
@@ -876,18 +883,22 @@ mod tests {
         fs::create_dir_all(&artifacts).unwrap();
 
         let preview = media.join("att-preview-1.img");
+        let active_part = media.join(".dl.1.0.part");
+        let active_tmp = artifacts.join(".art.1.0.tmp");
         let old_media = media.join("a-old.png");
         let mid_art = artifacts.join("b-mid.html");
         let new_media = media.join("c-new.png");
 
         fs::write(&preview, vec![1u8; 32]).unwrap();
+        fs::write(&active_part, vec![9u8; 512]).unwrap();
+        fs::write(&active_tmp, vec![8u8; 512]).unwrap();
         fs::write(&old_media, vec![2u8; 100]).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&mid_art, vec![3u8; 100]).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&new_media, vec![4u8; 100]).unwrap();
 
-        // Budget of 150 bytes keeps only the newest 100-byte file and removes att-preview-1.img.
+        // Budget of 150 bytes keeps only the newest 100-byte file, removes att-preview-1.img, and skips active temp files.
         let stats = prune_disk_caches_with_limits(&dir, 150, Duration::from_secs(3600), true);
         assert_eq!(stats.removed_files, 3);
         assert_eq!(stats.removed_bytes, 232);
@@ -896,6 +907,8 @@ mod tests {
         assert!(!old_media.exists());
         assert!(!mid_art.exists());
         assert!(new_media.exists());
+        assert!(active_part.exists(), "in-flight .part files must not be size-evicted");
+        assert!(active_tmp.exists(), "in-flight .tmp files must not be size-evicted");
 
         // Zero max_age prunes even freshly written files.
         let stats2 = prune_disk_caches_with_limits(&dir, 1024, Duration::ZERO, false);
