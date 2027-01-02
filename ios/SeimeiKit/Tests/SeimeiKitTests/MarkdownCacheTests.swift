@@ -62,5 +62,32 @@ final class MarkdownCacheTests: XCTestCase {
         let unmatched = "```unclosed $\\alpha$"
         XCTAssertEqual(MarkdownParser.replaceInlineMath(unmatched), "```unclosed \u{03B1}")
         XCTAssertEqual(MarkdownParser.prettifyTex("\\sum \\leq \\infty"), "\u{2211} \u{2264} \u{221E}")
+
+        // Uncached mode skips inserting transient live tails while keeping static entries warm.
+        MarkdownParser.inlineMathCache.resetCount()
+        let transient = "Transient live tail $\\beta$"
+        XCTAssertEqual(MarkdownParser.replaceInlineMath(transient, cache: false), "Transient live tail \u{03B2}")
+        XCTAssertEqual(MarkdownParser.replaceInlineMath(transient, cache: false), "Transient live tail \u{03B2}")
+        XCTAssertEqual(MarkdownParser.inlineMathCache.computeCount, 2)
+        XCTAssertEqual(MarkdownParser.replaceInlineMath(input, cache: true), expected)
+        XCTAssertEqual(MarkdownParser.inlineMathCache.computeCount, 2)
+
+        MarkdownParser.clearInlineMathCache()
+        XCTAssertEqual(MarkdownParser.replaceInlineMath(input, cache: true), expected)
+        XCTAssertEqual(MarkdownParser.inlineMathCache.computeCount, 3)
+    }
+
+    func testMarkdownBlockStoreClearPurgesStaticAndLiveEntries() {
+        let store = MarkdownBlockStore(staticCountLimit: 16, staticCostLimit: 4096)
+        let text = "# Heading\n\nBody paragraph."
+        _ = store.blocks(for: text, live: false)
+        _ = store.blocks(for: "live stream\n\ntail", live: true, key: "s1")
+        let beforeClear = store.parseCount
+        _ = store.blocks(for: text, live: false)
+        XCTAssertEqual(store.parseCount, beforeClear)
+
+        store.clear()
+        _ = store.blocks(for: text, live: false)
+        XCTAssertEqual(store.parseCount, beforeClear + 1)
     }
 }

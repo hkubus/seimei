@@ -540,17 +540,31 @@ public enum MarkdownParser {
             computes = 0
             lock.unlock()
         }
+
+        func clear() {
+            lock.lock()
+            cache.removeAllObjects()
+            lock.unlock()
+        }
     }
 
     static let inlineMathCache = InlineMathCache()
 
+    /// Purges cached inline math substitutions (e.g. on memory warning or logout).
+    public static func clearInlineMathCache() {
+        inlineMathCache.clear()
+    }
+
     /// Applies inline math substitution outside backtick code spans so shell variables like `$HOME` stay intact.
-    public static func replaceInlineMath(_ src: String) -> String {
+    /// Pass `cache: false` for transient live-streaming tails so partial prefixes do not evict static history.
+    public static func replaceInlineMath(_ src: String, cache: Bool = true) -> String {
         guard src.contains("$") || src.contains("\\(") else { return src }
-        if let hit = inlineMathCache.get(src) { return hit }
+        if cache, let hit = inlineMathCache.get(src) { return hit }
         inlineMathCache.noteCompute()
         let result = replaceInlineMathUncached(src)
-        inlineMathCache.set(src, result)
+        if cache {
+            inlineMathCache.set(src, result)
+        }
         return result
     }
 

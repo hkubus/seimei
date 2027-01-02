@@ -1227,6 +1227,95 @@ public final class ChatLog {
         openApprovalCount
     }
 
+    /// O(1) index lookup for a rendered item key.
+    public func indexOfKey(_ key: String) -> Int? {
+        keyIndex[key]
+    }
+
+    /// Unsettled approval items in display order, resolved from the approval index without scanning all rows.
+    public var openApprovalItems: [ChatItem] {
+        guard openApprovalCount > 0 else { return [] }
+        var indexed: [(Int, ChatItem)] = []
+        indexed.reserveCapacity(openApprovalCount)
+        for (aid, itemKey) in approvals where outcomes[aid] == nil {
+            guard let idx = keyIndex[itemKey], idx < items.count else { continue }
+            let item = items[idx]
+            if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _, _, _, _) = item, outcome == nil {
+                indexed.append((idx, item))
+            }
+        }
+        indexed.sort { $0.0 < $1.0 }
+        return indexed.map(\.1)
+    }
+
+    /// Drops the oldest items when `items.count > maxItems` and prunes dead entries across index maps.
+    /// Returns true if any leading items were removed.
+    @discardableResult
+    public func trimHead(keepingLast maxItems: Int) -> Bool {
+        guard maxItems > 0, items.count > maxItems else { return false }
+        let dropCount = items.count - maxItems
+        items.removeFirst(dropCount)
+        keyIndex.removeAll(keepingCapacity: true)
+        var minKeptEventId: Int64 = Int64.max
+        for i in items.indices {
+            let k = items[i].id
+            keyIndex[k] = i
+            if k.hasPrefix("e"), let eid = Int64(k.dropFirst()), eid > 0, eid < minKeptEventId {
+                minKeptEventId = eid
+            }
+        }
+        if let ak = activityKey, keyIndex[ak] == nil {
+            activityKey = nil
+            activityTurnId = 0
+        }
+        liveActivityByTurn = liveActivityByTurn.filter { keyIndex[$0.value] != nil }
+        itemTurnId = itemTurnId.filter { keyIndex[$0.key] != nil }
+        turnItemKeys.removeAll(keepingCapacity: true)
+        for (k, tid) in itemTurnId {
+            turnItemKeys[tid, default: []].append(k)
+        }
+        let activeTurns = Set(turnItemKeys.keys).union(liveActivityByTurn.keys)
+        watchEntries = watchEntries.filter { keyIndex[$0.value.msgKey] != nil }
+        watchByMsgId = watchByMsgId.filter { watchEntries[$0.value] != nil }
+        turnWatchId = turnWatchId.filter { watchEntries[$0.value] != nil || activeTurns.contains($0.key) }
+        turnWhy = turnWhy.filter { activeTurns.contains($0.key) }
+        detachedInterimByTurn = detachedInterimByTurn.filter { activeTurns.contains($0.key) }
+        seenFrom = seenFrom.filter {
+            !$0.value.isEmpty ? keyIndex[$0.value] != nil : activeTurns.contains($0.key)
+        }
+        tools = tools.filter { keyIndex[$0.value.itemKey] != nil }
+        notes = notes.filter { keyIndex[$0.value] != nil }
+        approvals = approvals.filter { keyIndex[$0.value] != nil }
+        if outcomes.count > maxItems {
+            outcomes = outcomes.filter { approvals[$0.key] != nil }
+        }
+        msgAt = msgAt.filter { keyIndex[$0.value] != nil }
+        for mid in msgAt.keys where mid > 0 && mid < minKeptEventId {
+            minKeptEventId = mid
+        }
+        msgRootId = msgRootId.filter { msgAt[$0.value] != nil }
+        appliedMsgIds = appliedMsgIds.filter { msgAt[$0.key] != nil }
+        msgTrigKey = msgTrigKey.filter { msgAt[$0.key] != nil && keyIndex[$0.value] != nil }
+        let threshold = minKeptEventId == Int64.max ? 0 : minKeptEventId
+        if threshold > 0 {
+            said = said.filter { $0.key >= threshold || msgAt[$0.key] != nil }
+            spoken = spoken.filter { $0 >= threshold || msgAt[$0] != nil }
+            seenIds = seenIds.filter { $0 >= threshold }
+        }
+        asks.open = asks.open.filter { !($0.value.0 === self && keyIndex[$0.value.1] == nil) }
+        pendingUpdates.removeAll { keyIndex[$0.key] == nil }
+        var openCount = 0
+        for (aid, itemKey) in approvals where outcomes[aid] == nil {
+            if let idx = keyIndex[itemKey], idx < items.count,
+               case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _, _, _, _) = items[idx],
+               outcome == nil {
+                openCount += 1
+            }
+        }
+        openApprovalCount = openCount
+        return true
+    }
+
     /// Returns and clears row updates produced since the last drain; history replay discards them.
     public func drainUpdates() -> [ChatRowUpdate] {
         guard !pendingUpdates.isEmpty else { return [] }
@@ -2782,6 +2871,93 @@ public struct OffscreenPingState: Equatable, Sendable {
         var bestOrder = -1
         for (pos, entry) in entries.enumerated() {
             let ord = indexById[entry.key] ?? -1
+            if ord >= bestOrder {
+                bestOrder = ord
+                bestPos = pos
+            }
+        }
+        return entries.remove(at: bestPos)
+    }
+
+    /// Records a live update using an O(1) key-index lookup instead of scanning all row IDs.
+    @discardableResult
+    public mutating func record(
+        key: String,
+        kind: OffscreenPingKind,
+        indexOfKey: (String) -> Int?,
+        visibleKeys: Set<String>
+    ) -> Bool {
+        guard !key.isEmpty, !visibleKeys.isEmpty, !visibleKeys.contains(key) else { return false }
+        guard let tIdx = indexOfKey(key) else { return false }
+        var minVis: Int?
+        for vis in visibleKeys {
+            if let idx = indexOfKey(vis) {
+                minVis = minVis.map { min($0, idx) } ?? idx
+            }
+        }
+        guard let minVisibleIdx = minVis, tIdx < minVisibleIdx else { return false }
+        if let existingIdx = entries.firstIndex(where: { $0.key == key }) {
+            let nextKind: OffscreenPingKind = (entries[existingIdx].kind == .updated || kind == .updated) ? .updated : .finished
+            let updated = OffscreenPing(key: key, kind: nextKind)
+            if entries[existingIdx] == updated { return false }
+            entries[existingIdx] = updated
+            return true
+        }
+        entries.append(OffscreenPing(key: key, kind: kind))
+        return true
+    }
+
+    /// Clears `key` when it enters the viewport, plus any queued row now below the visible range, in O(|entries| + |visibleKeys|).
+    @discardableResult
+    public mutating func markVisible(
+        key: String,
+        indexOfKey: (String) -> Int?,
+        visibleKeys: Set<String>
+    ) -> Bool {
+        guard !entries.isEmpty else { return false }
+        let before = entries
+        var maxVis = indexOfKey(key)
+        for vis in visibleKeys {
+            if let idx = indexOfKey(vis) {
+                maxVis = maxVis.map { max($0, idx) } ?? idx
+            }
+        }
+        entries.removeAll { entry in
+            if entry.key == key || visibleKeys.contains(entry.key) { return true }
+            guard let idx = indexOfKey(entry.key) else { return true }
+            if let maxVisibleIdx = maxVis, idx > maxVisibleIdx { return true }
+            return false
+        }
+        return entries != before
+    }
+
+    /// Drops entries removed from the feed or no longer above the viewport, in O(|entries| + |visibleKeys|).
+    @discardableResult
+    public mutating func prune(indexOfKey: (String) -> Int?, visibleKeys: Set<String>) -> Bool {
+        guard !entries.isEmpty else { return false }
+        let before = entries
+        var minVis: Int?
+        for vis in visibleKeys {
+            if let idx = indexOfKey(vis) {
+                minVis = minVis.map { min($0, idx) } ?? idx
+            }
+        }
+        entries.removeAll { entry in
+            guard let idx = indexOfKey(entry.key) else { return true }
+            if visibleKeys.contains(entry.key) { return true }
+            if let minVisibleIdx = minVis, idx >= minVisibleIdx { return true }
+            return false
+        }
+        return entries != before
+    }
+
+    /// Pops the queued entry closest above the viewport in O(|entries|).
+    public mutating func popTarget(indexOfKey: (String) -> Int?) -> OffscreenPing? {
+        guard !entries.isEmpty else { return nil }
+        var bestPos = entries.count - 1
+        var bestOrder = -1
+        for (pos, entry) in entries.enumerated() {
+            let ord = indexOfKey(entry.key) ?? -1
             if ord >= bestOrder {
                 bestOrder = ord
                 bestPos = pos

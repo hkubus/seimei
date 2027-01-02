@@ -22,6 +22,8 @@ public final class MarkdownBlockStore: @unchecked Sendable {
         var blocks: [MarkdownBlock]
     }
 
+    private static let maxCachedStaticUTF8 = 131_072
+
     private let lock = NSLock()
     private let staticCache = NSCache<NSString, Box>()
     private var liveStates: [String: LiveState] = [:]
@@ -29,9 +31,32 @@ public final class MarkdownBlockStore: @unchecked Sendable {
     private let liveLimit: Int
     private var parseCountStorage = 0
 
-    public init(staticCountLimit: Int = 256, liveLimit: Int = 8) {
+    public init(staticCountLimit: Int = 256, staticCostLimit: Int = 8 * 1024 * 1024, liveLimit: Int = 8) {
         staticCache.countLimit = staticCountLimit
+        staticCache.totalCostLimit = staticCostLimit
         self.liveLimit = liveLimit
+    }
+
+    /// Purges all cached static and live parse state (for memory warnings, backgrounding, or logout).
+    public func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        staticCache.removeAllObjects()
+        liveStates.removeAll()
+        liveOrder.removeAll()
+    }
+
+    /// Drops cached incremental state for one finished live stream, or all live streams when `key` is nil.
+    public func clearLive(key: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let key {
+            liveStates.removeValue(forKey: key)
+            liveOrder.removeAll { $0 == key }
+        } else {
+            liveStates.removeAll()
+            liveOrder.removeAll()
+        }
     }
 
     /// Number of parser calls made by this store, for cache behavior tests.
@@ -51,7 +76,11 @@ public final class MarkdownBlockStore: @unchecked Sendable {
                 return hit.blocks
             }
             let parsed = parse(text, live: false)
-            staticCache.setObject(Box(parsed), forKey: cacheKey)
+            let utf8Bytes = text.utf8.count
+            if utf8Bytes <= Self.maxCachedStaticUTF8 {
+                let cost = max(1, utf8Bytes * 2 + parsed.count * 128)
+                staticCache.setObject(Box(parsed), forKey: cacheKey, cost: cost)
+            }
             return parsed
         }
         return liveBlocksLocked(for: text, key: key)
