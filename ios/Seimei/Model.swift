@@ -54,11 +54,10 @@ private final class ConversationCache {
     var lastEventId: Int64 = 0
     var firstEventId: Int64 = 0
     var hasOlder = false
+    var hasLoadedOlderPages = false
     var asks: AsksTracker
     var chatLog: ChatLog
     var trajLog: ChatLog
-    var chatItems: [ChatItem] = []
-    var trajectoryItems: [ChatItem] = []
     var waitingApprovals = 0
     var pendingMessages: [PendingMessage] = []
     var liveStreams: [LiveStream] = []
@@ -403,8 +402,20 @@ final class Model {
         let updates: [ChatRowUpdate]
     }
 
-    private(set) var chatItems: [ChatItem] = []
-    private(set) var trajectoryItems: [ChatItem] = []
+    private var chatItemsVersion: UInt64 = 0
+    private var trajectoryItemsVersion: UInt64 = 0
+    var chatItems: [ChatItem] {
+        _ = chatItemsVersion
+        return chatLog.items
+    }
+    var trajectoryItems: [ChatItem] {
+        _ = trajectoryItemsVersion
+        return trajLog.items
+    }
+    /// O(1) key index lookup for the active lane's ChatLog.
+    func chatIndexOfKey(_ key: String, lane: String = "c") -> Int? {
+        (lane == "t" ? trajLog : chatLog).indexOfKey(key)
+    }
     private(set) var historyGeneration = 0
     private(set) var liveRowUpdateBatch = LiveRowUpdateBatch(seq: 0, updates: [])
     private(set) var pendingMessages: [PendingMessage] = []
@@ -424,7 +435,11 @@ final class Model {
     // Live detail feed for an open side thread, shikigami worker, or user session
     private(set) var detailKind: String?
     private(set) var detailId: String?
-    private(set) var detailItems: [ChatItem] = []
+    private var detailItemsVersion: UInt64 = 0
+    var detailItems: [ChatItem] {
+        _ = detailItemsVersion
+        return detailLog.items
+    }
     private(set) var detailLoadGeneration = 0
     private(set) var detailPending: [PendingMessage] = []
     private(set) var detailLoading = false
@@ -485,11 +500,22 @@ final class Model {
     @ObservationIgnored private let mediaDiskCache = MediaDiskCache()
     @ObservationIgnored private let chatDiskCache = ChatDiskCache()
     @ObservationIgnored private var diskCacheEpoch: UInt64 = 0
+    private static let liveRawEventLimit = 600
+    private static let olderHistoryRawEventLimit = 2000
+    private static let detailRawEventLimit = 800
+    private static let maxCachedThreads = 6
+
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var networkAvailable = true
     @ObservationIgnored private var networkInterfaceMask: UInt8 = 0
-    @ObservationIgnored private var networkWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var networkWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var streamOpenedAt: Date?
+    @ObservationIgnored private var replayingReset = false
+    @ObservationIgnored private var batchingEvents = false
+    @ObservationIgnored private var liveActivitySyncDirty = false
+    @ObservationIgnored private var hasLoadedOlderPages = false
+    @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private let streamClock = StreamClock()
     @ObservationIgnored private var consecutiveBehindSyncs = 0
     @ObservationIgnored private var backgroundSyncTask: Task<Void, Never>?
@@ -517,6 +543,7 @@ final class Model {
     @ObservationIgnored private var pendingDeltas: [String: (text: String, lane: String, re: Int64)] = [:]
     @ObservationIgnored private var mainCache = ConversationCache()
     @ObservationIgnored private var threadCaches: [String: ConversationCache] = [:]
+    @ObservationIgnored private var threadCacheOrder: [String] = []
     @ObservationIgnored private var threadSwitchGen = 0
     @ObservationIgnored private var searchSeq = 0
     @ObservationIgnored private var detailGen = 0
@@ -538,6 +565,8 @@ final class Model {
     @ObservationIgnored private var publishedChatRevision: UInt64 = 0
     @ObservationIgnored private var publishedTrajLogId: ObjectIdentifier?
     @ObservationIgnored private var publishedTrajRevision: UInt64 = 0
+    @ObservationIgnored private var publishedDetailLogId: ObjectIdentifier?
+    @ObservationIgnored private var publishedDetailRevision: UInt64 = 0
 
     private init() {
         let defaults = UserDefaults.standard
@@ -573,6 +602,37 @@ final class Model {
             self.backgroundKeepAlive.restoreSessionAfterClip()
             return true
         }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    /// Drops transient caches and trims active logs under iOS memory pressure.
+    private func handleMemoryWarning() {
+        imageCache.removeAllObjects()
+        thumbCache.removeAllObjects()
+        MarkdownParser.clearInlineMathCache()
+        threadCaches.removeAll()
+        threadCacheOrder.removeAll()
+        hasLoadedOlderPages = false
+        mainCache.hasLoadedOlderPages = false
+        trimActiveHistoryIfNeeded(forceLiveCap: true)
+        trimCacheIfNeeded(mainCache, forceLiveCap: true)
+        if detailId == nil {
+            detailLog = ChatLog(lane: "c")
+            detailRawEvents.removeAll()
+            detailIndexById.removeAll()
+        } else {
+            trimDetailHistoryIfNeeded()
+        }
+        publishDetailLog()
+        publishLogs()
     }
 
     private func updateNetworkAvailability(_ available: Bool, interfaceMask: UInt8) {
@@ -580,7 +640,7 @@ final class Model {
         networkAvailable = available
         if available {
             networkInterfaceMask = interfaceMask
-            let waiters = networkWaiters
+            let waiters = Array(networkWaiters.values)
             networkWaiters.removeAll()
             for w in waiters { w.resume() }
             // Reconnect immediately on Wi-Fi <-> cellular handoff instead of waiting on a dead socket.
@@ -593,14 +653,25 @@ final class Model {
     }
 
     private func waitForNetwork() async {
-        guard !networkAvailable else { return }
-        await withCheckedContinuation { cont in
-            if networkAvailable {
-                cont.resume()
-            } else {
-                networkWaiters.append(cont)
+        guard !networkAvailable, !Task.isCancelled else { return }
+        let waiterId = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if networkAvailable || Task.isCancelled {
+                    cont.resume()
+                } else {
+                    networkWaiters[waiterId] = cont
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelNetworkWaiter(waiterId)
             }
         }
+    }
+
+    private func cancelNetworkWaiter(_ id: UUID) {
+        networkWaiters.removeValue(forKey: id)?.resume()
     }
 
     private func draftKey(for threadId: String?) -> String {
@@ -725,6 +796,10 @@ final class Model {
             keepAliveTimedOut = false
             flushDraftSave()
             persistMainHistorySnapshot()
+            // Evict RAM image caches and trim inactive thread caches; disk media cache stays warm for resume.
+            imageCache.removeAllObjects()
+            thumbCache.removeAllObjects()
+            evictThreadCaches(keepingAtMost: 2)
             sendPresence(focused: false, immediate: true)
             if shouldKeepAlive {
                 syncLiveActivity()
@@ -1103,12 +1178,12 @@ final class Model {
         lastEventId = 0
         firstEventId = 0
         hasOlder = false
+        hasLoadedOlderPages = false
         loadingOlder = false
         asks = AsksTracker()
         chatLog = ChatLog(lane: "c", asks: asks, compactTurns: true)
         trajLog = ChatLog(lane: "t", asks: asks)
-        chatItems = []
-        trajectoryItems = []
+        publishLogs()
         historyGeneration = 0
         waitingApprovals = 0
         decidingAids = []
@@ -1126,10 +1201,12 @@ final class Model {
         unreadChat = 0
         detailKind = nil
         detailId = nil
-        detailItems = []
+        detailLog = ChatLog(lane: "c")
+        publishDetailLog()
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
+        detailIndexById = [:]
         detailLastEventId = 0
         detailGapAt = 0
         detailSessionNext = nil
@@ -1143,6 +1220,7 @@ final class Model {
         tasksShowAllProjects = false
         mainCache = ConversationCache()
         threadCaches = [:]
+        threadCacheOrder = []
         threadSwitchGen += 1
         threadsDefaults = [:]
         recentCwds = []
@@ -1223,8 +1301,7 @@ final class Model {
                 guard let self else { return }
                 await self.waitForNetwork()
                 guard !Task.isCancelled else { return }
-                let openedAt = Date()
-                var didOpen = false
+                self.streamOpenedAt = nil
                 do {
                     // Only download full history on cold start; subsequent reconnects resume incrementally via ?after=.
                     let mainLast = self.activeThreadId == nil ? self.lastEventId : self.mainCache.lastEventId
@@ -1240,6 +1317,7 @@ final class Model {
                             clock.touch()
                             await MainActor.run {
                                 guard let self else { return }
+                                self.streamOpenedAt = Date()
                                 self.awayGraceTask?.cancel()
                                 self.awaySince = nil
                                 self.online = true
@@ -1260,13 +1338,14 @@ final class Model {
                             clock.touch()
                             await MainActor.run {
                                 guard let self else { return }
-                                for ev in evs {
-                                    self.handleEvent(ev)
+                                self.performEventBatch {
+                                    for ev in evs {
+                                        self.handleEvent(ev)
+                                    }
                                 }
                             }
                         }
                     )
-                    didOpen = true
                 } catch ApiError.unauthorized {
                     self.lock()
                     return
@@ -1278,9 +1357,10 @@ final class Model {
                         self.scheduleAwayGrace()
                     }
                 }
-                if didOpen && Date().timeIntervalSince(openedAt) > 10 {
+                if let openedAt = self.streamOpenedAt, Date().timeIntervalSince(openedAt) > 10 {
                     backoff = 1
                 }
+                self.streamOpenedAt = nil
                 let jittered = backoff * Double.random(in: 0.8...1.2)
                 do {
                     try await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
@@ -1318,6 +1398,8 @@ final class Model {
         searchTask = nil
         presenceTask?.cancel()
         presenceTask = nil
+        streamOpenedAt = nil
+        replayingReset = false
         online = false
     }
 
@@ -1344,6 +1426,8 @@ final class Model {
         lastEventId = jsonInt64(r, "last")
         firstEventId = evs.first.map { jsonInt64($0, "id") } ?? 0
         hasOlder = firstEventId > 1
+        hasLoadedOlderPages = false
+        replayingReset = false
         if let st = r["state"] as? [String: Any] { applyState(st) }
         if let ws = r["workers"] as? [[String: Any]] { workers = ws.compactMap(WorkerInfo.init) }
         if let ss = r["sessions"] as? [[String: Any]] { sessions = ss.compactMap(SessionInfo.init) }
@@ -1388,6 +1472,7 @@ final class Model {
                         let id = jsonInt64(ev, "id")
                         if id > 0 { seenEventIds.insert(id) }
                     }
+                    hasLoadedOlderPages = true
                     firstEventId = jsonInt64(rawEvents[0], "id")
                     hasOlder = firstEventId > 1
                     rebuildLogs()
@@ -1425,17 +1510,130 @@ final class Model {
         if publishedChatLogId != chatId || publishedChatRevision != chatLog.revision {
             publishedChatLogId = chatId
             publishedChatRevision = chatLog.revision
-            chatItems = chatLog.items
+            chatItemsVersion &+= 1
         }
         let trajId = ObjectIdentifier(trajLog)
         if publishedTrajLogId != trajId || publishedTrajRevision != trajLog.revision {
             publishedTrajLogId = trajId
             publishedTrajRevision = trajLog.revision
-            trajectoryItems = trajLog.items
+            trajectoryItemsVersion &+= 1
         }
         let nextWaiting = chatLog.waitingApprovals
         if waitingApprovals != nextWaiting { waitingApprovals = nextWaiting }
         syncLiveActivity()
+    }
+
+    private func publishDetailLog() {
+        let detailIdObj = ObjectIdentifier(detailLog)
+        if publishedDetailLogId != detailIdObj || publishedDetailRevision != detailLog.revision {
+            publishedDetailLogId = detailIdObj
+            publishedDetailRevision = detailLog.revision
+            detailItemsVersion &+= 1
+        }
+    }
+
+    /// Defers log publishes, off-screen ping drains, and ActivityKit syncs until an event chunk finishes.
+    private func performEventBatch(_ body: () -> Void) {
+        let outerEvents = !batchingEvents
+        let outerLA = !batchingLiveActivitySync
+        batchingEvents = true
+        batchingLiveActivitySync = true
+        body()
+        if outerEvents {
+            batchingEvents = false
+            trimActiveHistoryIfNeeded()
+            publishLogs()
+            let updates = chatLog.drainUpdates()
+            if !replayingReset && !updates.isEmpty {
+                liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+            }
+        }
+        if outerLA {
+            batchingLiveActivitySync = false
+            if liveActivitySyncDirty {
+                liveActivitySyncDirty = false
+                syncLiveActivity()
+            }
+        }
+    }
+
+    /// Caps active `rawEvents` and `ChatLog` items while preserving user-loaded older pages up to a hard ceiling.
+    private func trimActiveHistoryIfNeeded(forceLiveCap: Bool = false) {
+        let limit = (!forceLiveCap && hasLoadedOlderPages) ? Self.olderHistoryRawEventLimit : Self.liveRawEventLimit
+        if rawEvents.count > limit {
+            let dropCount = rawEvents.count - limit
+            for i in 0..<dropCount {
+                let droppedId = jsonInt64(rawEvents[i], "id")
+                if droppedId > 0 { seenEventIds.remove(droppedId) }
+            }
+            rawEvents.removeFirst(dropCount)
+            firstEventId = rawEvents.first.map { jsonInt64($0, "id") } ?? 0
+            hasOlder = firstEventId > 1
+        }
+        chatLog.trimHead(keepingLast: limit)
+        trajLog.trimHead(keepingLast: limit)
+    }
+
+    private func trimCacheIfNeeded(_ cache: ConversationCache, forceLiveCap: Bool = false) {
+        let limit = (!forceLiveCap && cache.hasLoadedOlderPages) ? Self.olderHistoryRawEventLimit : Self.liveRawEventLimit
+        if cache.rawEvents.count > limit {
+            let dropCount = cache.rawEvents.count - limit
+            for i in 0..<dropCount {
+                let droppedId = jsonInt64(cache.rawEvents[i], "id")
+                if droppedId > 0 { cache.seenEventIds.remove(droppedId) }
+            }
+            cache.rawEvents.removeFirst(dropCount)
+            cache.firstEventId = cache.rawEvents.first.map { jsonInt64($0, "id") } ?? 0
+            cache.hasOlder = cache.firstEventId > 1
+        }
+        cache.chatLog.trimHead(keepingLast: limit)
+        cache.trajLog.trimHead(keepingLast: limit)
+        cache.waitingApprovals = cache.chatLog.waitingApprovals
+    }
+
+    private func trimDetailHistoryIfNeeded() {
+        let limit = Self.detailRawEventLimit
+        if detailRawEvents.count > limit {
+            let dropCount = detailRawEvents.count - limit
+            detailRawEvents.removeFirst(dropCount)
+            detailIndexById.removeAll(keepingCapacity: true)
+            for (idx, e) in detailRawEvents.enumerated() {
+                let eid = jsonInt64(e, "id")
+                if eid > 0 { detailIndexById[eid] = idx }
+            }
+        }
+        detailLog.trimHead(keepingLast: limit)
+    }
+
+    private func evictThreadCaches(keepingAtMost cap: Int) {
+        while threadCacheOrder.count > cap {
+            let oldest = threadCacheOrder.removeFirst()
+            threadCaches.removeValue(forKey: oldest)
+        }
+    }
+
+    private func handleStreamReset() {
+        replayingReset = true
+        if activeThreadId == nil {
+            rawEvents = []
+            seenEventIds = []
+            lastEventId = 0
+            firstEventId = 0
+            hasOlder = false
+            hasLoadedOlderPages = false
+            asks = AsksTracker()
+            chatLog = ChatLog(lane: "c", asks: asks, compactTurns: true)
+            trajLog = ChatLog(lane: "t", asks: asks)
+            pendingDeltas.removeAll()
+            liveStreams = []
+            waitingApprovals = 0
+            historyGeneration += 1
+            if !batchingEvents {
+                publishLogs()
+            }
+        } else {
+            mainCache = ConversationCache()
+        }
     }
 
     private func flushPendingDeltas() {
@@ -1491,10 +1689,12 @@ final class Model {
             }
             if wasBusy {
                 chatLog.compactLegacy(includeLast: true)
-                publishLogs()
-                let updates = chatLog.drainUpdates()
-                if historyGeneration > 0 && !updates.isEmpty {
-                    liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+                if !batchingEvents {
+                    publishLogs()
+                    let updates = chatLog.drainUpdates()
+                    if historyGeneration > 0 && !replayingReset && !updates.isEmpty {
+                        liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+                    }
                 }
             }
         }
@@ -1587,9 +1787,7 @@ final class Model {
             cache.chatLog.add(ev)
         }
         _ = cache.chatLog.drainUpdates()
-        cache.chatItems = cache.chatLog.items
-        cache.trajectoryItems = cache.trajLog.items
-        cache.waitingApprovals = cache.chatLog.waitingApprovals
+        trimCacheIfNeeded(cache)
     }
 
     private func applyStateToCache(_ st: [String: Any], cache: ConversationCache) {
@@ -1607,7 +1805,6 @@ final class Model {
             if wasBusy {
                 cache.chatLog.compactLegacy(includeLast: true)
                 _ = cache.chatLog.drainUpdates()
-                cache.chatItems = cache.chatLog.items
                 cache.waitingApprovals = cache.chatLog.waitingApprovals
             }
         }
@@ -1668,8 +1865,13 @@ final class Model {
         let id = jsonInt64(ev, "id")
         guard id > 0, !seenEventIds.contains(id) else { return }
         seenEventIds.insert(id)
+        if firstEventId == 0 || id < firstEventId {
+            firstEventId = id
+            hasOlder = id > 1
+        }
         insertRawEvent(ev, id: id)
         routeEvent(ev)
+        trimActiveHistoryIfNeeded()
         publishLogs()
         let updates = chatLog.drainUpdates()
         if !updates.isEmpty {
@@ -1692,6 +1894,10 @@ final class Model {
             return
         }
         if id > 0 { seenEventIds.insert(id) }
+        if firstEventId == 0 || (id > 0 && id < firstEventId) {
+            firstEventId = id
+            hasOlder = id > 1
+        }
         if type == "assistant" {
             let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
             if !isCommand {
@@ -1715,16 +1921,19 @@ final class Model {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
             }
         }
-        if countUnread && (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
+        if countUnread && !replayingReset && (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
             let mainVisible = destination == .chat && activeThreadId == nil && chatLane == "c" && navPath.isEmpty
             if !mainVisible { unreadChat += 1 }
         }
         insertRawEvent(ev, id: id)
         routeEvent(ev)
-        publishLogs()
-        let updates = chatLog.drainUpdates()
-        if !updates.isEmpty {
-            liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+        if !batchingEvents {
+            trimActiveHistoryIfNeeded()
+            publishLogs()
+            let updates = chatLog.drainUpdates()
+            if !replayingReset && !updates.isEmpty {
+                liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+            }
         }
     }
 
@@ -1741,7 +1950,7 @@ final class Model {
                         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
                     }
                 }
-                if (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
+                if !replayingReset && (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
                     unreadChat += 1
                 }
                 applyStoredEventToCache(ev, cache: mainCache, advanceCursor: true)
@@ -1749,7 +1958,21 @@ final class Model {
             return
         }
         switch type {
+        case "reset":
+            handleStreamReset()
         case "state":
+            if replayingReset {
+                replayingReset = false
+                let nextBusy = (ev["busy"] as? Bool) ?? false
+                if activeThreadId == nil {
+                    chatLog.compactLegacy(includeLast: !nextBusy)
+                    _ = chatLog.drainUpdates()
+                    historyGeneration += 1
+                } else {
+                    mainCache.chatLog.compactLegacy(includeLast: !nextBusy)
+                    _ = mainCache.chatLog.drainUpdates()
+                }
+            }
             if activeThreadId == nil {
                 applyState(ev)
             } else {
@@ -2117,11 +2340,10 @@ final class Model {
         snap.lastEventId = lastEventId
         snap.firstEventId = firstEventId
         snap.hasOlder = hasOlder
+        snap.hasLoadedOlderPages = hasLoadedOlderPages
         snap.asks = asks
         snap.chatLog = chatLog
         snap.trajLog = trajLog
-        snap.chatItems = chatItems
-        snap.trajectoryItems = trajectoryItems
         snap.waitingApprovals = waitingApprovals
         snap.pendingMessages = pendingMessages
         snap.liveStreams = liveStreams
@@ -2135,7 +2357,12 @@ final class Model {
         snap.turnDoing = turnDoing
         snap.harness = harness
         if let prev = activeThreadId {
+            snap.hasLoadedOlderPages = false
+            trimCacheIfNeeded(snap, forceLiveCap: true)
             threadCaches[prev] = snap
+            threadCacheOrder.removeAll { $0 == prev }
+            threadCacheOrder.append(prev)
+            evictThreadCaches(keepingAtMost: Self.maxCachedThreads)
         } else {
             mainCache = snap
         }
@@ -2150,6 +2377,7 @@ final class Model {
             parkActiveConversation()
             let next: ConversationCache
             if let tid = targetId {
+                threadCacheOrder.removeAll { $0 == tid }
                 if let cached = threadCaches.removeValue(forKey: tid) {
                     next = cached
                 } else if let th = thread(id: tid) {
@@ -2165,15 +2393,16 @@ final class Model {
             lastEventId = next.lastEventId
             firstEventId = next.firstEventId
             hasOlder = next.hasOlder
+            hasLoadedOlderPages = next.hasLoadedOlderPages
             asks = next.asks
             chatLog = next.chatLog
             trajLog = next.trajLog
-            chatItems = next.chatItems
-            trajectoryItems = next.trajectoryItems
             publishedChatLogId = ObjectIdentifier(chatLog)
             publishedChatRevision = chatLog.revision
             publishedTrajLogId = ObjectIdentifier(trajLog)
             publishedTrajRevision = trajLog.revision
+            chatItemsVersion &+= 1
+            trajectoryItemsVersion &+= 1
             waitingApprovals = next.waitingApprovals
             pendingMessages = next.pendingMessages
             liveStreams = next.liveStreams
@@ -2217,14 +2446,16 @@ final class Model {
             ? "api/threads/\(Api.escape(tid))?after=\(cursor)"
             : "api/threads/\(Api.escape(tid))?limit=200"
         guard let r = try? await api.get(path), threadSwitchGen == gen, activeThreadId == tid else { return }
-        if let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
-            upsertThread(updated)
-        }
-        if let st = r["state"] as? [String: Any] {
-            applyState(st)
-        }
+        let serverReset = (r["reset"] as? Bool) ?? false
         let evs = (r["events"] as? [[String: Any]]) ?? []
-        if cursor == 0 || reset {
+        if cursor == 0 || reset || serverReset {
+            batchingLiveActivitySync = true
+            if let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
+                upsertThread(updated)
+            }
+            if let st = r["state"] as? [String: Any] {
+                applyState(st)
+            }
             rawEvents = evs
             seenEventIds = Set(evs.compactMap {
                 let id = jsonInt64($0, "id")
@@ -2235,13 +2466,25 @@ final class Model {
             lastEventId = max(lastFromResp, maxEv)
             firstEventId = evs.first.map { jsonInt64($0, "id") } ?? 0
             hasOlder = firstEventId > 1
+            hasLoadedOlderPages = false
             let echoed = Set(evs.map { jsonStr($0, "cid") }.filter { !$0.isEmpty })
             pendingMessages.removeAll { echoed.contains($0.id) }
             rebuildLogs()
             historyGeneration += 1
-        } else if !evs.isEmpty {
-            for ev in evs {
-                applyActiveStoredEvent(ev, countUnread: false)
+            batchingLiveActivitySync = false
+            liveActivitySyncDirty = false
+            syncLiveActivity()
+        } else {
+            performEventBatch {
+                if let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
+                    upsertThread(updated)
+                }
+                if let st = r["state"] as? [String: Any] {
+                    applyState(st)
+                }
+                for ev in evs {
+                    applyActiveStoredEvent(ev, countUnread: false)
+                }
             }
         }
         if lastEventId > 0 {
@@ -2346,9 +2589,9 @@ final class Model {
         sessionPollTask = nil
         detailKind = kind
         detailId = id
-        detailItems = []
         detailPending = []
         detailRawEvents = []
+        detailIndexById = [:]
         detailLastEventId = 0
         detailGapAt = 0
         detailSessionNext = nil
@@ -2361,6 +2604,7 @@ final class Model {
         detailLiveLines = []
         detailMetrics = nil
         detailLog = ChatLog(lane: "c")
+        publishDetailLog()
         detailLoading = true
         await refreshDetail(reset: true, expectedGen: gen)
         if kind == "session" && detailGen == gen {
@@ -2377,7 +2621,8 @@ final class Model {
         seenTasks[id] = nil
         detailKind = nil
         detailId = nil
-        detailItems = []
+        detailLog = ChatLog(lane: "c")
+        publishDetailLog()
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
@@ -2765,6 +3010,8 @@ final class Model {
             threads.removeAll { $0.id == id }
             allThreads?.removeAll { $0.id == id }
             threadCaches.removeValue(forKey: id)
+            threadCacheOrder.removeAll { $0 == id }
+            UserDefaults.standard.removeObject(forKey: draftKey(for: id))
             if activeThreadId == id {
                 selectThread(nil)
             }
@@ -2801,6 +3048,7 @@ final class Model {
         guard last > 0 else { return }
         seenTasks[id]?.cancel()
         seenTasks[id] = Task { [weak self] in
+            defer { self?.seenTasks.removeValue(forKey: id) }
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard let self, !Task.isCancelled else { return }
             _ = try? await self.api.post("api/threads/\(Api.escape(id))/seen", ["last": last])
@@ -2881,8 +3129,8 @@ final class Model {
                 clearMatchingDetailPending(for: e, exactOnly: true)
                 detailLog.add(e)
             }
-            let nextItems = detailLog.items
-            if detailItems != nextItems { detailItems = nextItems }
+            trimDetailHistoryIfNeeded()
+            publishDetailLog()
             detailLoadGeneration += 1
             return
         }
@@ -2926,8 +3174,8 @@ final class Model {
         } else {
             for e in fresh { detailLog.add(e) }
         }
-        let nextItems = detailLog.items
-        if detailItems != nextItems { detailItems = nextItems }
+        trimDetailHistoryIfNeeded()
+        publishDetailLog()
     }
 
     private func clearMatchingDetailPending(for ev: [String: Any], exactOnly: Bool) {
@@ -3435,7 +3683,8 @@ final class Model {
         let mDoing = activeThreadId == nil ? turnDoing : mainCache.turnDoing
         let mStarted = activeThreadId == nil ? turnStarted : mainCache.turnStarted
         let mSteps = activeThreadId == nil ? turnSteps : mainCache.turnSteps
-        let mItems = activeThreadId == nil ? chatItems : mainCache.chatItems
+        let mLog = activeThreadId == nil ? chatLog : mainCache.chatLog
+        let mItems = mLog.items
         let mWaiting = activeThreadId == nil ? waitingApprovals : mainCache.waitingApprovals
         return LiveActivityInput(
             brand: brand,
@@ -3447,7 +3696,7 @@ final class Model {
             sessions: sessions,
             threads: threads,
             tasks: tasks,
-            pendingApprovals: mWaiting > 0 ? PendingApprovalInfo.fromChatItems(mItems, brand: brand) : [],
+            pendingApprovals: mWaiting > 0 ? PendingApprovalInfo.fromChatItems(mLog.openApprovalItems, brand: brand) : [],
             pendingApprovalCount: mWaiting,
             chatToolDetail: LiveActivityInput.extractChatDetail(from: mItems),
             chatError: LiveActivityInput.extractChatError(from: mItems),
@@ -3456,7 +3705,12 @@ final class Model {
     }
 
     private func syncLiveActivity() {
-        guard !loadingHistory, !batchingLiveActivitySync, phase == .open else { return }
+        guard !loadingHistory, phase == .open else { return }
+        if batchingLiveActivitySync {
+            liveActivitySyncDirty = true
+            return
+        }
+        liveActivitySyncDirty = false
         if hasActiveWork && sendGraceActive {
             clearSendGrace()
         }
@@ -3702,15 +3956,24 @@ final class Model {
                 if let tasksJSON = await tasksReq {
                     response["tasks"] = tasksJSON
                 }
-                var refreshedSessions: [SessionInfo] = []
-                for session in activeSessions {
-                    if let detail = try? await currentApi.get("api/sessions/\(session.pid)"),
-                       let row = detail["session"] as? [String: Any],
-                       let parsed = SessionInfo(json: row) {
-                        refreshedSessions.append(parsed)
-                    } else {
-                        refreshedSessions.append(session)
+                let refreshedSessions: [SessionInfo] = await withTaskGroup(
+                    of: (Int, SessionInfo).self, returning: [SessionInfo].self
+                ) { group in
+                    for (idx, session) in activeSessions.enumerated() {
+                        group.addTask {
+                            if let detail = try? await currentApi.get("api/sessions/\(session.pid)"),
+                               let row = detail["session"] as? [String: Any],
+                               let parsed = SessionInfo(json: row) {
+                                return (idx, parsed)
+                            }
+                            return (idx, session)
+                        }
                     }
+                    var results = Array(activeSessions)
+                    for await (idx, session) in group {
+                        results[idx] = session
+                    }
+                    return results
                 }
                 guard let self, !Task.isCancelled else {
                     runner.finish(success: false)

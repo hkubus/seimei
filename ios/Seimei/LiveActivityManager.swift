@@ -23,15 +23,23 @@ final class LiveActivityManager {
     private var pendingUpdate: (activity: Activity<SeimeiActivityAttributes>, content: ActivityContent<SeimeiActivityAttributes.ContentState>)?
     private var lastExecutedUpdateAt: Date?
     private var pendingOnSettled: (@MainActor () -> Void)?
+    private var didRestoreExisting = false
 
-    init() { restoreExistingActivities() }
+    init() {
+        // Defer ActivityKit XPC lookup off cold-launch Model.shared initialization.
+        Task { @MainActor [weak self] in
+            self?.restoreExistingActivitiesIfNeeded()
+        }
+    }
 
     var lastSnapshot: LiveActivitySnapshot? { coordinator.lastSnapshot }
     var isWorking: Bool { coordinator.isWorking }
     var hasPendingCompletion: Bool { coordinator.hasPendingCompletion }
     var hasActiveActivity: Bool { activeActivity() != nil }
 
-    private func restoreExistingActivities() {
+    private func restoreExistingActivitiesIfNeeded() {
+        guard !didRestoreExisting else { return }
+        didRestoreExisting = true
         let active = Activity<SeimeiActivityAttributes>.activities.filter { $0.activityState == .active || $0.activityState == .stale }
         guard let first = active.first else { return }
         currentActivity = first
@@ -50,6 +58,7 @@ final class LiveActivityManager {
         input: LiveActivityInput, isForeground: Bool,
         allowDeferredDismissal: Bool = true, onSettled: (@MainActor () -> Void)? = nil
     ) {
+        restoreExistingActivitiesIfNeeded()
         let existing = activeActivity(), prev = coordinator.lastSnapshot
         let hadPending = coordinator.hasPendingCompletion, isStale = existing?.activityState == .stale
         let canStart = !userDismissedRun && isForeground && (existing != nil || ActivityAuthorizationInfo().areActivitiesEnabled)
@@ -106,6 +115,7 @@ final class LiveActivityManager {
 
     /// Hands off any active 10-second completion hold to ActivityKit's system dismissal policy before app suspension.
     func flushPendingCompletionToSystem() {
+        restoreExistingActivitiesIfNeeded()
         cancelTimers()
         let existing = activeActivity(), effect = coordinator.handOffCompletionToSystem(), settled = takePendingOnSettled()
         switch effect {
@@ -117,6 +127,7 @@ final class LiveActivityManager {
 
     /// Immediately dismisses any active Live Activity (e.g. on logout or unpair).
     func endImmediately() {
+        didRestoreExisting = true
         cancelTimers(); pendingOnSettled = nil; coordinator.reset(); userDismissedRun = false; cancelBackgroundRefresh()
         let toEnd = Activity<SeimeiActivityAttributes>.activities; currentActivity = nil
         guard !toEnd.isEmpty else { return }

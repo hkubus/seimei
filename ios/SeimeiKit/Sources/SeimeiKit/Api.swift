@@ -47,7 +47,7 @@ public struct Post {
 }
 
 /// The server's HTTP API as the app calls it: JSON both ways, with the bearer token or page session cookie once logged in.
-public struct Api {
+public struct Api: @unchecked Sendable {
     public let server: String
     public let token: String?
     public let cookie: String?
