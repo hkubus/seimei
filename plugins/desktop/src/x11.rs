@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::BufRead;
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -40,6 +40,8 @@ static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").unwrap());
 
 pub struct X11 {
     ctx: Ctx,
+    wm_checked: Mutex<Option<Instant>>,
+    windows_cache: Mutex<Option<Vec<Value>>>,
 }
 
 fn env() -> Env {
@@ -87,7 +89,17 @@ fn xdotool(args: &[&str], timeout: f64) -> Result<String, String> {
 
 impl X11 {
     pub fn new(ctx: Ctx) -> X11 {
-        X11 { ctx }
+        X11 { ctx, wm_checked: Mutex::default(), windows_cache: Mutex::default() }
+    }
+
+    fn wm_check(&self) -> Result<(), String> {
+        if std::env::var("DISPLAY").map_or(true, |d| d.is_empty()) {
+            return Err("no X display (DISPLAY is not set)".into());
+        }
+        if !props(&["-root", "_NET_SUPPORTING_WM_CHECK"])?.contains_key("_NET_SUPPORTING_WM_CHECK") {
+            return Err("the X display has no EWMH window manager".into());
+        }
+        Ok(())
     }
 
     fn root(&self) -> Result<BTreeMap<String, String>, String> {
@@ -106,6 +118,18 @@ impl X11 {
             .find(|s| s["name"] == workspace)
             .and_then(|s| s["id"].as_i64())
             .ok_or_else(|| format!("no desktop called {workspace}"))
+    }
+
+    fn windows_with_focus(&self, active: i64, refresh: bool) -> Result<Vec<Value>, String> {
+        if refresh || self.windows_cache.lock().unwrap().is_none() {
+            return self.windows();
+        }
+        let mut out = self.windows_cache.lock().unwrap().clone().unwrap_or_default();
+        for w in &mut out {
+            w["is_focused"] = json!(w["id"].as_i64() == Some(active));
+        }
+        *self.windows_cache.lock().unwrap() = Some(out.clone());
+        Ok(out)
     }
 }
 
@@ -127,13 +151,18 @@ impl Backend for X11 {
     }
 
     fn env(&self) -> Result<Env, String> {
-        if std::env::var("DISPLAY").map_or(true, |d| d.is_empty()) {
-            return Err("no X display (DISPLAY is not set)".into());
+        if let Some(at) = *self.wm_checked.lock().unwrap()
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return Ok(env());
         }
-        if !props(&["-root", "_NET_SUPPORTING_WM_CHECK"])?.contains_key("_NET_SUPPORTING_WM_CHECK") {
-            return Err("the X display has no EWMH window manager".into());
-        }
+        self.wm_check()?;
+        *self.wm_checked.lock().unwrap() = Some(Instant::now());
         Ok(env())
+    }
+
+    fn up(&self) -> bool {
+        self.wm_check().is_ok()
     }
 
     fn session(&self) -> Option<String> {
@@ -170,6 +199,7 @@ impl Backend for X11 {
                 "is_urgent": get("_NET_WM_STATE").contains("_NET_WM_STATE_DEMANDS_ATTENTION"), "is_floating": false,
                 "pos": [i]}));
         }
+        *self.windows_cache.lock().unwrap() = Some(out.clone());
         Ok(out)
     }
 
@@ -291,7 +321,8 @@ impl Backend for X11 {
         let stdout = child.stdout.take().unwrap();
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(stdout).lines() {
-                if line.is_err() || tx.send(()).is_err() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
                     return;
                 }
             }
@@ -299,10 +330,32 @@ impl Backend for X11 {
         let result = (|| {
             emit("up", Value::Null);
             emit("windows", Value::Array(self.windows()?));
-            while rx.recv().is_ok() {
+            while let Ok(first) = rx.recv() {
                 // A change often comes as several lines at once: take them together.
-                while rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
-                emit("windows", Value::Array(self.windows()?));
+                let mut lines = vec![first];
+                while let Ok(line) = rx.recv_timeout(Duration::from_millis(50)) {
+                    lines.push(line);
+                }
+                let mut refresh = false;
+                let mut active = None;
+                for line in &lines {
+                    let name = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+                    if name == "_NET_CLIENT_LIST" {
+                        refresh = true;
+                    } else if name == "_NET_ACTIVE_WINDOW" {
+                        active = Some(
+                            IDS.find_iter(line)
+                                .next()
+                                .and_then(|m| i64::from_str_radix(&m.as_str()[2..], 16).ok())
+                                .unwrap_or(0),
+                        );
+                    }
+                }
+                let wins = match active {
+                    Some(active) if !refresh => self.windows_with_focus(active, false)?,
+                    _ => self.windows()?,
+                };
+                emit("windows", Value::Array(wins));
             }
             Ok(())
         })();

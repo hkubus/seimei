@@ -569,7 +569,7 @@ impl Desktop {
     pub(super) async fn agent_idle(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            if !self.agent.idle() {
+            if !self.agent.idle() || self.agent.idle_reaped() {
                 continue;
             }
             let me = self.clone();

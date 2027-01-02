@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use regex::Regex;
@@ -23,6 +23,7 @@ pub struct Niri {
     ctx: Ctx,
     /// A niri seimei runs itself (the agent display): only its socket, never the user's.
     pinned: Option<PathBuf>,
+    cached: Arc<Mutex<Option<PathBuf>>>,
 }
 
 fn down() -> String {
@@ -36,41 +37,59 @@ fn window(mut w: Value) -> Value {
 
 impl Niri {
     pub fn new(ctx: Ctx) -> Niri {
-        Niri { ctx, pinned: None }
+        Niri { ctx, pinned: None, cached: Arc::new(Mutex::default()) }
     }
 
     /// The niri behind one socket.
     pub fn pinned(ctx: Ctx, socket: PathBuf) -> Niri {
-        Niri { ctx, pinned: Some(socket) }
+        Niri { ctx, pinned: Some(socket), cached: Arc::new(Mutex::default()) }
     }
 
     fn socket(&self) -> Option<PathBuf> {
         match &self.pinned {
             Some(p) => listening(p).then(|| p.clone()),
-            None => session_socket(&self.ctx, "niri.", ".sock"),
+            None => {
+                if let Some(p) = self.cached.lock().unwrap().clone()
+                    && listening(&p)
+                {
+                    return Some(p);
+                }
+                let found = session_socket(&self.ctx, "niri.", ".sock");
+                *self.cached.lock().unwrap() = found.clone();
+                found
+            }
         }
     }
 
     /// One request on niri's socket: "Windows", "Workspaces", "Outputs", "FocusedWindow", "KeyboardLayouts".
     fn ipc(&self, request: &str) -> Result<Value, String> {
+        let reply = self.ipc_value(&json!(request))?;
+        Ok(match reply.get(request) {
+            Some(v) if reply.is_object() => v.clone(),
+            _ => reply,
+        })
+    }
+
+    fn ipc_value(&self, request: &Value) -> Result<Value, String> {
         let sock = self.socket().ok_or_else(down)?;
         let mut s = UnixStream::connect(sock).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        s.write_all(format!("{}\n", json!(request)).as_bytes()).map_err(|e| e.to_string())?;
+        s.write_all(format!("{}\n", request).as_bytes()).map_err(|e| e.to_string())?;
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
         let reply: Value = serde_json::from_str(&line).map_err(|e| format!("niri: {e}"))?;
         if let Some(e) = reply.get("Err") {
             return Err(super::as_text(e));
         }
-        let ok = reply["Ok"].clone();
-        Ok(match ok.get(request) {
-            Some(v) if ok.is_object() => v.clone(),
-            _ => ok,
-        })
+        Ok(reply["Ok"].clone())
     }
 
-    fn act(&self, args: &[&str]) -> Result<String, String> {
+    fn ipc_action(&self, action: Value) -> Result<String, String> {
+        self.ipc_value(&json!({"Action": action}))?;
+        Ok(String::new())
+    }
+
+    fn cli_action(&self, args: &[&str]) -> Result<String, String> {
         let mut argv = vec!["niri", "msg", "action"];
         argv.extend(args);
         let r = exec(&argv, &self.env()?, None, 10.0)?;
@@ -94,12 +113,14 @@ impl Niri {
     /// Hand the old clipboard to a wl-copy started by niri, so it stays when seimei restarts.
     fn restore_clipboard(&self, saved: Option<(String, Vec<u8>)>) {
         let r = match saved {
-            None => self.act(&["spawn", "--", "wl-copy", "--clear"]),
+            None => self.ipc_action(json!({"Spawn": {"command": ["wl-copy", "--clear"]}})),
             Some((kind, data)) => (|| {
                 let path = std::env::temp_dir().join(format!("seimei-clip-{}", token_urlsafe(6)));
                 private_file(&path, &data)?;
                 let p = path.display();
-                self.act(&["spawn-sh", "--", &format!("wl-copy -t {} < {p}; rm -f {p}", sh_quote(&kind))])
+                self.ipc_action(
+                    json!({"SpawnSh": {"command": format!("wl-copy -t {} < {p}; rm -f {p}", sh_quote(&kind))}}),
+                )
             })(),
         };
         if r.is_err() {
@@ -192,13 +213,21 @@ impl Backend for Niri {
         if !QUERIES.contains(&what) {
             return Err(one_of(&QUERIES));
         }
-        let r = exec(&["niri", "msg", "--json", what], &self.env()?, None, 10.0)?.ok(&format!("niri msg {what}"))?;
-        let v: Value = serde_json::from_str(&r.text()).map_err(|e| format!("niri msg {what} is not JSON: {e}"))?;
-        Ok(v.to_string())
+        let request = match what {
+            "outputs" => "Outputs",
+            "workspaces" => "Workspaces",
+            "windows" => "Windows",
+            "focused-window" => "FocusedWindow",
+            "focused-output" => "FocusedOutput",
+            "layers" => "Layers",
+            "keyboard-layouts" => "KeyboardLayouts",
+            _ => "Version",
+        };
+        Ok(self.ipc(request)?.to_string())
     }
 
     fn action(&self, args: &[String]) -> Result<String, String> {
-        self.act(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        self.cli_action(&args.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     fn action_hit(&self, args: &[String], ours: &Ours) -> Option<String> {
@@ -222,11 +251,15 @@ impl Backend for Niri {
     }
 
     fn focus(&self, wid: i64) -> Result<(), String> {
-        self.act(&["focus-window", "--id", &wid.to_string()]).map(drop)
+        self.ipc_action(json!({"FocusWindow": {"id": wid}})).map(drop)
     }
 
     fn move_to_workspace(&self, wid: i64, workspace: &str) -> Result<(), String> {
-        self.act(&["move-window-to-workspace", "--window-id", &wid.to_string(), "--focus", "false", workspace])
+        let reference = match workspace.parse::<u8>() {
+            Ok(idx) => json!({"Index": idx}),
+            Err(_) => json!({"Name": workspace}),
+        };
+        self.ipc_action(json!({"MoveWindowToWorkspace": {"window_id": wid, "reference": reference, "focus": false}}))
             .map(drop)
     }
 
@@ -237,17 +270,18 @@ impl Backend for Niri {
             let ws = spaces.iter().find(|s| s["id"] == w["workspace_id"]).ok_or("no workspace for the window")?;
             let empty = spaces.iter().filter(|s| s["output"] == ws["output"] && s["active_window_id"].is_null());
             let last = empty.max_by_key(|s| s["idx"].as_i64().unwrap_or(0)).ok_or("no empty workspace to name")?;
-            self.act(&["set-workspace-name", "--workspace", &super::as_text(&last["idx"]), name])?;
+            let idx = last["idx"].as_u64().unwrap_or(1) as u8;
+            self.ipc_action(json!({"SetWorkspaceName": {"name": name, "workspace": {"Index": idx}}}))?;
         }
         self.move_to_workspace(wid, name)
     }
 
     fn switch_layout(&self, idx: i64) -> Result<(), String> {
-        self.act(&["switch-layout", &idx.to_string()]).map(drop)
+        self.ipc_action(json!({"SwitchLayout": {"layout": {"Index": idx}}})).map(drop)
     }
 
     fn spawn_sh(&self, script: &str) -> Result<(), String> {
-        self.act(&["spawn-sh", "--", script]).map(drop)
+        self.ipc_action(json!({"SpawnSh": {"command": script}})).map(drop)
     }
 
     /// niri's window capture also takes over the clipboard, so the clipboard is put back afterwards.
@@ -259,7 +293,9 @@ impl Backend for Niri {
         let path = dir.join("w.png");
         let p = path.display().to_string();
         let shot = (|| {
-            self.act(&["screenshot-window", "--id", &wid.to_string(), "--write-to-disk", "true", "--path", &p])?;
+            self.ipc_action(json!({"ScreenshotWindow": {
+                "id": wid, "write_to_disk": true, "show_pointer": false, "send_notification": true, "path": p
+            }}))?;
             for _ in 0..60 {
                 if path.metadata().is_ok_and(|m| m.len() > 0) && png_complete(&path) {
                     return std::fs::read(&path).map_err(|e| e.to_string());

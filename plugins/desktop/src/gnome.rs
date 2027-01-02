@@ -4,6 +4,7 @@
 //! Input on the user's display is uinput, as on the other compositors; the extension's virtual devices drive a headless shell.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -39,22 +40,27 @@ pub struct Gnome {
     ctx: Ctx,
     /// The user's session, or a shell seimei runs itself (the agent display).
     reach: Reach,
+    bus: Mutex<Option<(Env, Bus)>>,
 }
 
 impl Gnome {
     pub fn new(ctx: Ctx) -> Gnome {
-        Gnome { ctx, reach: Reach::new("GNOME", META.label, None) }
+        Gnome { ctx, reach: Reach::new("GNOME", META.label, None), bus: Mutex::default() }
     }
 
     /// A headless shell seimei runs itself, reached through env.
     pub fn pinned(ctx: Ctx, env: Env) -> Gnome {
-        Gnome { ctx, reach: Reach::new("GNOME", META.label, Some(env)) }
+        Gnome { ctx, reach: Reach::new("GNOME", META.label, Some(env)), bus: Mutex::default() }
     }
 
     /// One request to the extension.
     pub fn call(&self, req: Value) -> Result<Value, String> {
-        let mut bus = Bus::session(&self.env()?, &self.ctx.run)?;
-        let r = bus.call(
+        let env = self.env()?;
+        let mut guard = self.bus.lock().unwrap();
+        if guard.as_ref().is_none_or(|(e, _)| *e != env) {
+            *guard = Some((env.clone(), Bus::session(&env, &self.ctx.run)?));
+        }
+        let r = guard.as_mut().unwrap().1.call(
             "org.seimei.Desktop",
             "/org/seimei/Desktop",
             "org.seimei.Desktop",
@@ -63,8 +69,13 @@ impl Gnome {
             &[],
             20.0,
         );
-        let r =
-            r.map_err(|e| if e.contains("ServiceUnknown") || e.contains("UnknownMethod") { missing() } else { e })?;
+        let r = match r {
+            Ok(v) => v,
+            Err(e) => {
+                *guard = None;
+                return Err(if e.contains("ServiceUnknown") || e.contains("UnknownMethod") { missing() } else { e });
+            }
+        };
         let out: Value = serde_json::from_str(r[0].as_str().unwrap_or("null")).map_err(|e| e.to_string())?;
         match out.get("error").and_then(|e| e.as_str()) {
             Some(e) => Err(e.to_string()),

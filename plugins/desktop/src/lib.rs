@@ -18,7 +18,10 @@ pub mod wire;
 pub mod x11;
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -524,22 +527,21 @@ impl Desktop {
         }
         let geo = format!("{x},{y} {w}x{h}");
         let full = if truthy(&o["scale"]) { number(&o["scale"]) } else { 1.0 };
-        // PNG while it fits, then JPEG at falling quality, then smaller.
-        let ladder = [
-            ("png", 0, full),
-            ("jpeg", 90, full),
-            ("jpeg", 75, full),
-            ("jpeg", 75, full * 0.7),
-            ("jpeg", 70, full * 0.5),
-        ];
-        let mut out = vec![];
+        // Capture once at full resolution; if it is too large, re-encode locally instead of recapturing.
+        let png = self.b.region(&geo, full, "png", 0)?;
+        if png.len() <= REGION_MAX {
+            return Ok((png, "image/png".into(), geo));
+        }
+        let img = image::load_from_memory(&png).map_err(|e| format!("region image: {e}"))?;
+        let ladder = [("jpeg", 90, full), ("jpeg", 75, full), ("jpeg", 75, full * 0.7), ("jpeg", 70, full * 0.5)];
+        let mut last = Vec::new();
         for (kind, q, s) in ladder {
-            out = self.b.region(&geo, s, kind, q)?;
-            if out.len() <= REGION_MAX {
-                return Ok((out, format!("image/{kind}"), geo));
+            last = backend::encode(img.clone(), s, kind, q)?;
+            if last.len() <= REGION_MAX {
+                return Ok((last, format!("image/{kind}"), geo));
             }
         }
-        Ok((out, "image/jpeg".into(), geo))
+        Ok((last, "image/jpeg".into(), geo))
     }
 
     // ---------- launching ----------
@@ -996,27 +998,126 @@ impl Desktop {
     }
 }
 
-/// The AT-SPI helper on the system Python (it has PyGObject); -I keeps it from importing anything next to it.
+struct A11yWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    env: backend::Env,
+}
+
+impl A11yWorker {
+    fn spawn(env: &backend::Env) -> Result<A11yWorker, String> {
+        // The system Python has PyGObject; -I keeps it from importing anything next to it.
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-I", "-W", "ignore", "-u", "-c", HELPER])
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("python3: {e}"))?;
+        let stdin = child.stdin.take().ok_or("a11y helper stdin")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("a11y helper stdout")?);
+        let stderr = child.stderr.take();
+        Ok(A11yWorker { child, stdin, stdout, stderr, env: env.clone() })
+    }
+
+    fn describe_exit(&mut self, msg: &str) -> String {
+        let mut err = msg.to_string();
+        if let Some(mut st) = self.stderr.take() {
+            let mut s = String::new();
+            let _ = st.read_to_string(&mut s);
+            if !s.trim().is_empty() {
+                err = format!("{msg}: {}", s.trim());
+            }
+        }
+        let chars: Vec<char> = err.trim().chars().collect();
+        let tail: String = chars[chars.len().saturating_sub(500)..].iter().collect();
+        let code = self.child.try_wait().ok().flatten().and_then(|s| s.code());
+        if tail.is_empty() { format!("exit {code:?}") } else { tail }
+    }
+
+    fn request(&mut self, args: &[String]) -> Result<Value, String> {
+        let line = serde_json::to_string(&json!({"args": args})).map_err(|e| e.to_string())?;
+        writeln!(self.stdin, "{line}").and_then(|_| self.stdin.flush()).map_err(|e| format!("a11y helper: {e}"))?;
+        let fd = self.stdout.get_ref().as_raw_fd();
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut ready = false;
+        for _ in 0..300 {
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if rc > 0 {
+                ready = true;
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("a11y helper poll: {err}"));
+        }
+        if !ready {
+            return Err("a11y helper timed out".into());
+        }
+        let mut out = String::new();
+        let n = self.stdout.read_line(&mut out).map_err(|e| format!("a11y helper: {e}"))?;
+        if n == 0 {
+            let msg = self.describe_exit("a11y helper exited");
+            return Err(msg);
+        }
+        serde_json::from_str(&out).map_err(|e| format!("a11y helper answer: {e}"))
+    }
+}
+
+impl Drop for A11yWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static A11Y_WORKER: LazyLock<Mutex<Option<A11yWorker>>> = LazyLock::new(Mutex::default);
+
+/// Queries the persistent AT-SPI helper, respawning it once if it exited.
+fn a11y_call(args: &[String], env: &backend::Env) -> Value {
+    let mut guard = A11Y_WORKER.lock().unwrap();
+    if guard.as_ref().is_some_and(|w| w.env != *env) {
+        *guard = None;
+    }
+    if guard.is_none() {
+        match A11yWorker::spawn(env) {
+            Ok(w) => *guard = Some(w),
+            Err(e) => return json!({"error": e}),
+        }
+    }
+    let first = guard.as_mut().unwrap().request(args);
+    match first {
+        Ok(v) => v,
+        Err(e) => {
+            *guard = None;
+            if !e.contains("timed out")
+                && let Ok(w) = A11yWorker::spawn(env)
+            {
+                *guard = Some(w);
+                if let Ok(v) = guard.as_mut().unwrap().request(args) {
+                    return v;
+                }
+                *guard = None;
+            }
+            json!({"error": e})
+        }
+    }
+}
+
+/// The AT-SPI helper on the system Python (it has PyGObject), kept warm across calls.
 async fn a11y(args: &[&str], env: backend::Env) -> Value {
-    let mut argv = vec!["/usr/bin/python3", "-I", "-W", "ignore", "-c", HELPER];
-    argv.extend(args);
-    let argv: Vec<String> = argv.into_iter().map(String::from).collect();
-    let r = tokio::task::spawn_blocking(move || {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        backend::exec(&refs, &env, None, 30.0)
-    })
-    .await
-    .expect("a11y");
-    let (code, out, err) = match r {
-        Ok(o) => (o.code, o.text(), o.err()),
-        Err(e) => (124, String::new(), e),
-    };
-    serde_json::from_str(&out).unwrap_or_else(|_| {
-        let msg = if err.is_empty() { out } else { err };
-        let msg: Vec<char> = msg.trim().chars().collect();
-        let tail: String = msg[msg.len().saturating_sub(500)..].iter().collect();
-        json!({"error": if tail.is_empty() { format!("exit {code}") } else { tail }})
-    })
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    match tokio::task::spawn_blocking(move || a11y_call(&argv, &env)).await {
+        Ok(v) => v,
+        Err(e) => json!({"error": format!("a11y helper: {e}")}),
+    }
 }
 
 /// Recent mako notifications: what is showing, then the history.

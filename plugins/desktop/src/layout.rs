@@ -100,6 +100,13 @@ fn sort_key(r: &Value) -> (String, f64, Vec<f64>) {
     (if truthy(&r["output"]) { as_text(&r["output"]) } else { String::new() }, ws, pos)
 }
 
+/// Whether the snapshot differs from the saved layout enough to rewrite it.
+fn needs_write(saved: Option<&Value>, snap: &Value) -> bool {
+    let same = saved.is_some_and(|s| session_of(s) == snap["session"] && s.get("windows") == snap.get("windows"));
+    let has_windows = snap["windows"].as_array().is_some_and(|w| !w.is_empty());
+    (has_windows && !same) || !saved.is_some_and(truthy)
+}
+
 impl Desktop {
     fn layout_path(&self) -> PathBuf {
         self.state.join("layout.json")
@@ -161,15 +168,41 @@ impl Desktop {
         }
         let snap = self.blocking(|d| d.snapshot()).await?;
         let path = self.layout_path();
-        let mut saved = read_json(&path);
-        let aside = saved.as_ref().is_some_and(|s| truthy(s) && session_of(s) != snap["session"]);
-        if aside {
-            std::fs::rename(&path, self.previous_path()).map_err(|e| e.to_string())?;
-            saved = None;
-        }
-        if snap["windows"].as_array().is_some_and(|w| !w.is_empty()) || !saved.as_ref().is_some_and(truthy) {
-            write_json(&path, &snap).map_err(|e| e.to_string())?;
-        }
-        Ok(aside)
+        let previous = self.previous_path();
+        tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let mut saved = read_json(&path);
+            let aside = saved.as_ref().is_some_and(|s| truthy(s) && session_of(s) != snap["session"]);
+            if aside {
+                std::fs::rename(&path, &previous).map_err(|e| e.to_string())?;
+                saved = None;
+            }
+            if needs_write(saved.as_ref(), &snap) {
+                write_json(&path, &snap).map_err(|e| e.to_string())?;
+            }
+            Ok(aside)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_layout_is_not_rewritten() {
+        let window = json!({"app_id": "app", "title": "t"});
+        let snap = json!({"session": "niri.1.sock", "time": 10.0, "windows": [window]});
+        let saved = json!({"session": "niri.1.sock", "time": 5.0, "windows": [window]});
+        assert!(!needs_write(Some(&saved), &snap));
+        let changed = json!({"session": "niri.1.sock", "time": 11.0, "windows": [json!({"app_id": "other"})]});
+        assert!(needs_write(Some(&saved), &changed));
+        assert!(needs_write(None, &snap));
+        let empty = json!({"session": "niri.1.sock", "time": 12.0, "windows": []});
+        assert!(!needs_write(Some(&saved), &empty), "closing every window keeps the saved layout");
+        assert!(needs_write(None, &empty), "but the first empty snapshot is written");
+        let other_session = json!({"session": "niri.2.sock", "time": 13.0, "windows": [window]});
+        assert!(needs_write(Some(&saved), &other_session));
     }
 }

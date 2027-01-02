@@ -1,6 +1,7 @@
 """AT-SPI access for seimei, run with the system Python (python3 -I), which has PyGObject.
 Usage: a11y_helper.py tree <pid> [depth] [filter] | act <pid> <path> <action name or index> | set-text <pid> <path> <text>
-A path is the child indexes from the app down, like 0/2/5. Output is JSON on stdout."""
+A path is the child indexes from the app down, like 0/2/5. Output is JSON on stdout.
+Without a command it is a line worker: one {"args": [...]} JSON request per stdin line, one JSON reply per stdout line."""
 
 import json
 import sys
@@ -128,5 +129,27 @@ def main(argv):
     return {"error": f"unknown command {cmd}"}
 
 
+def serve():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            out = main([str(x) for x in req.get("args", [])])
+        except SystemExit as e:
+            try:
+                out = json.loads(e.code) if isinstance(e.code, str) else {"error": str(e.code)}
+            except ValueError:
+                out = {"error": str(e.code)}
+        except Exception as e:
+            out = {"error": str(e)}
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
 if __name__ == "__main__":
-    print(json.dumps(main(sys.argv[1:]), ensure_ascii=False))
+    if len(sys.argv) > 1:
+        print(json.dumps(main(sys.argv[1:]), ensure_ascii=False))
+    else:
+        serve()

@@ -12,6 +12,8 @@ SOCK, STATE = sys.argv[1], sys.argv[2]
 
 
 def answer(req, state):
+    if isinstance(req, dict) and "Action" in req:
+        return "Handled"
     if req == "Windows":
         return {"Windows": state["windows"]}
     if req == "Workspaces":
