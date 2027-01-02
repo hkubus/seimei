@@ -68,23 +68,33 @@ pub fn discover(cwd: Option<&Path>) -> Vec<Skill> {
 }
 
 fn discover_cached(roots: &[PathBuf]) -> Vec<Skill> {
-    {
+    let root_stamps: Vec<Option<Stamp>> = roots.iter().map(|r| stamp(r)).collect();
+    let cached = {
         let cache = CACHE.lock().unwrap();
-        if let Some(entry) = cache.get(roots)
-            && entry.checked.elapsed() < CACHE_TTL
-            && entry.root_stamps == roots.iter().map(|r| stamp(r)).collect::<Vec<_>>()
-            && entry.file_stamps == entry.skills.iter().map(|s| stamp(&s.path)).collect::<Vec<_>>()
-        {
-            return entry.skills.clone();
+        cache.get(roots).map(|entry| {
+            let paths: Vec<PathBuf> = entry.skills.iter().map(|s| s.path.clone()).collect();
+            (entry.checked, entry.root_stamps.clone(), entry.skills.clone(), paths)
+        })
+    };
+    if let Some((checked, cached_roots, skills, paths)) = cached
+        && checked.elapsed() < CACHE_TTL
+        && cached_roots == root_stamps
+    {
+        let file_stamps: Vec<Option<Stamp>> = paths.iter().map(|p| stamp(p)).collect();
+        let still_cached = {
+            let cache = CACHE.lock().unwrap();
+            cache.get(roots).is_some_and(|entry| {
+                entry.checked == checked && entry.root_stamps == root_stamps && entry.file_stamps == file_stamps
+            })
+        };
+        if still_cached {
+            return skills;
         }
     }
     let skills = discover_in_roots(roots);
-    let entry = Cached {
-        checked: Instant::now(),
-        root_stamps: roots.iter().map(|r| stamp(r)).collect(),
-        file_stamps: skills.iter().map(|s| stamp(&s.path)).collect(),
-        skills: skills.clone(),
-    };
+    let root_stamps: Vec<Option<Stamp>> = roots.iter().map(|r| stamp(r)).collect();
+    let file_stamps: Vec<Option<Stamp>> = skills.iter().map(|s| stamp(&s.path)).collect();
+    let entry = Cached { checked: Instant::now(), root_stamps, file_stamps, skills: skills.clone() };
     let mut cache = CACHE.lock().unwrap();
     if cache.len() >= CACHE_MAX && !cache.contains_key(roots) {
         cache.clear();

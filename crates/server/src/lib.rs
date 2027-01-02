@@ -225,7 +225,9 @@ impl SseHub {
             let mut inner = self.inner.lock().unwrap();
             inner.clients.retain(|tx| tx.try_send(SseFrame { id, bytes: bytes.clone() }).is_ok());
         }
-        self.inner.lock().unwrap().pumping = false;
+        let mut inner = self.inner.lock().unwrap();
+        inner.clients.clear();
+        inner.pumping = false;
     }
 }
 
@@ -535,29 +537,9 @@ fn sized_event<'a>(files: &Files, ev: &'a Value) -> Cow<'a, Value> {
     ev
 }
 
-/// The lightweight shape of a live `swarms` snapshot: boards are summarized instead of resent.
-fn summary_event(ev: &Value) -> Cow<'_, Value> {
-    if ev["type"] != "swarms" {
-        return Cow::Borrowed(ev);
-    }
-    let Some(obj) = ev.as_object() else { return Cow::Borrowed(ev) };
-    let mut out = serde_json::Map::with_capacity(obj.len());
-    for (key, value) in obj {
-        if key == "list" {
-            let rows: Vec<Value> =
-                value.as_array().map(|rows| rows.iter().map(swarms::summarize_ref).collect()).unwrap_or_default();
-            out.insert(key.clone(), Value::Array(rows));
-        } else {
-            out.insert(key.clone(), value.clone());
-        }
-    }
-    Cow::Owned(Value::Object(out))
-}
-
-/// One SSE frame for a stored or flashed event, sized and summarized once for all subscribers.
+/// One SSE frame for a stored or flashed event, sized once for all subscribers.
 fn frame_event(files: &Files, ev: &Value) -> Bytes {
-    let summary = summary_event(ev);
-    let sized = sized_event(files, summary.as_ref());
+    let sized = sized_event(files, ev);
     sse(sized.as_ref())
 }
 
@@ -1204,12 +1186,13 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         if let Ok(raw) = axum::body::to_bytes(body, usize::MAX).await {
             // Large JSON bodies compress on a blocking thread so the two Tokio workers stay responsive.
             let (raw, gz) = if raw.len() >= GZIP_OFFLOAD {
+                let fallback = raw.clone();
                 tokio::task::spawn_blocking(move || {
                     let gz = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len());
                     (raw, gz)
                 })
                 .await
-                .unwrap_or_else(|_| (Bytes::new(), None))
+                .unwrap_or_else(|_| (fallback, None))
             } else {
                 let gz = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len());
                 (raw, gz)
@@ -1672,7 +1655,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     // The swarms ride the history bootstrap too, so a phone that restarts shows them without waiting
     // for the stream's first snapshot or a mutation.
     buf.extend_from_slice(b",\"swarms\":");
-    let _ = serde_json::to_writer(&mut buf, &swarms::snapshot(&app)["list"]);
+    let _ = serde_json::to_writer(&mut buf, &app.swarms.snapshot(&app.pool)["list"]);
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
     buf.extend_from_slice(b",\"commands\":");
@@ -1936,7 +1919,7 @@ async fn stream_events(
         app.threads.listing(),
         app.usage.snapshot(),
         app.watcher.snapshot(),
-        swarms::snapshot(app),
+        app.swarms.snapshot(&app.pool),
     ];
     for snap in snaps {
         if !send_sse(tx, &mut shut, sse(&snap)).await {
@@ -4210,28 +4193,40 @@ surface = "#fafbff"
     }
 
     #[tokio::test]
-    async fn sse_frames_once_and_swarm_summaries_keep_the_detail_board() {
+    async fn sse_frames_once_and_swarm_snapshots_keep_the_full_board() {
         let (app, dir) = test_app("sse-frame", None, Default::default(), |_, _, _| {});
         let swarm = app.swarms.create("board", "goal", "/tmp", None).unwrap();
-        let (swarm, _) = app.swarms.post(&swarm.id, "coordinator", "hello board", vec![]).unwrap();
 
         let (mut f1, g1) = app.sse.subscribe();
         let (mut f2, g2) = app.sse.subscribe();
-        let ev = app.events.add(json!({"type": "user", "text": "hi"})).unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(2), f1.recv()).await.unwrap().unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(2), f2.recv()).await.unwrap().unwrap();
-        assert_eq!(first.id, Some(ev["id"].as_i64().unwrap()));
-        assert_eq!(first.id, second.id);
-        assert_eq!(first.bytes, second.bytes);
-        assert_eq!(first.bytes.as_ptr(), second.bytes.as_ptr(), "both streams share one pre-framed buffer");
+        let (swarm, _) = app.swarms.post(&swarm.id, "coordinator", "hello board", vec![]).unwrap();
+        let mut saw_swarms = false;
+        for _ in 0..4 {
+            let first = tokio::time::timeout(Duration::from_secs(2), f1.recv()).await.unwrap().unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(2), f2.recv()).await.unwrap().unwrap();
+            assert_eq!(first.id, second.id);
+            assert_eq!(first.bytes, second.bytes);
+            assert_eq!(first.bytes.as_ptr(), second.bytes.as_ptr(), "both streams share one pre-framed buffer");
+            let text = String::from_utf8_lossy(&first.bytes);
+            if text.contains("\"type\":\"swarms\"") {
+                assert!(text.contains("\"board\":["), "SSE swarm snapshot keeps its board: {text}");
+                assert!(text.contains("hello board"), "{text}");
+                saw_swarms = true;
+                break;
+            }
+        }
+        assert!(saw_swarms, "a swarms snapshot reaches every subscriber");
         drop((g1, g2));
 
         let hist = body_json(history(State(app.clone()), Query([("limit".into(), "10".into())].into())).await).await;
         let rows = hist["swarms"].as_array().unwrap();
         let row = rows.iter().find(|r| r["id"] == swarm.id).unwrap();
-        assert!(row.get("board").is_none(), "list snapshot omits the board: {row}");
-        assert_eq!(row["board_count"], 1);
-        assert_eq!(row["last_post"]["text"], "hello board");
+        assert_eq!(row["board"].as_array().unwrap().len(), 1, "history keeps the board: {row}");
+        assert_eq!(row["board"][0]["text"], "hello board");
+
+        let listed = body_json(swarms::list(State(app.clone())).await).await;
+        let row = listed["swarms"].as_array().unwrap().iter().find(|r| r["id"] == swarm.id).unwrap();
+        assert_eq!(row["board"].as_array().unwrap().len(), 1, "swarm list keeps the board: {row}");
 
         let detail = body_json(swarms::get(State(app), UrlPath(swarm.id.clone())).await.unwrap()).await;
         assert_eq!(detail["board"].as_array().unwrap().len(), 1);
