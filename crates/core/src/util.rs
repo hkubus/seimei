@@ -331,6 +331,15 @@ impl JsonSaver {
         self.save_small_or_grow(&data);
     }
 
+    /// Always defer serialization and disk I/O off Tokio regardless of file size; outside Tokio, small saves stay inline.
+    pub fn save_debounced<T: Serialize + Send + 'static>(&self, data: T) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.enqueue(PendingSave::Deferred(Box::new(move |path| write_json_compact_counting(path, &data))));
+            return;
+        }
+        self.save_owned(data);
+    }
+
     fn save_small_or_grow(&self, data: &impl Serialize) {
         let bytes = match serde_json::to_vec(data) {
             Ok(b) => b,
@@ -839,12 +848,20 @@ mod tests {
         let saver = JsonSaver::new(&path);
         let big: Vec<String> = (0..2000).map(|i| format!("big-{i}")).collect();
         saver.save(&big);
+        // Reset last_len so the small follow-up takes the inline path while the big write is still pending.
+        saver.inner.last_len.store(0, std::sync::atomic::Ordering::Relaxed);
         let small = serde_json::json!({"fresh": true});
+        let expected = serde_json::to_string(&small).unwrap();
         saver.save(&small);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            expected,
+            "small save must write inline immediately before the debounce timer fires"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            serde_json::to_string(&small).unwrap(),
+            expected,
             "stale debounced write must not overwrite the newer inline state"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -294,11 +294,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-static PROC_SWEEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static PROC_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn collect_proc_cmdlines() -> Vec<ProcEntry> {
     #[cfg(test)]
-    PROC_SWEEPS.fetch_add(1, Ordering::Relaxed);
+    PROC_SWEEPS.with(|c| c.set(c.get() + 1));
     procfs::pids()
         .into_iter()
         .filter_map(|pid| {
@@ -2178,7 +2180,7 @@ mod tests {
 
     #[test]
     fn proc_snapshot_shares_one_sweep_across_multiple_scan_calls() {
-        let before = PROC_SWEEPS.load(Ordering::Relaxed);
+        let before = PROC_SWEEPS.with(std::cell::Cell::get);
         let (a, b, c) = with_proc_snapshot(|| {
             let x: Vec<i64> = scan_proc_fds(|_| false, |pid, _, out| out.push(pid));
             let y: Vec<i64> = scan_proc_fds(|_| false, |pid, _, out| out.push(pid));
@@ -2186,6 +2188,6 @@ mod tests {
             (x, y, z)
         });
         assert!(a.is_empty() && b.is_empty() && c.is_empty());
-        assert_eq!(PROC_SWEEPS.load(Ordering::Relaxed), before + 1, "three scans must share one /proc sweep");
+        assert_eq!(PROC_SWEEPS.with(std::cell::Cell::get), before + 1, "three scans must share one /proc sweep");
     }
 }

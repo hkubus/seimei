@@ -55,12 +55,14 @@ struct TimeRow {
 }
 
 #[cfg(test)]
-static TAIL_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static TAIL_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The newest timestamp a log can hold and its file mtime, read from the tail without scanning the file.
 fn newest_time(log: &EventLog) -> (f64, f64) {
     #[cfg(test)]
-    TAIL_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TAIL_OPENS.with(|c| c.set(c.get() + 1));
     let Ok(mut file) = std::fs::File::open(log.path()) else { return (0.0, 0.0) };
     let Ok(meta) = file.metadata() else { return (0.0, 0.0) };
     let mtime = meta
@@ -620,7 +622,7 @@ mod tests {
             // If this stale source were opened, its t=50.0 event would surface ahead of chat.
             ("worker", "stale", vec![ev(99, 50.0, "assistant", "deal hidden in stale file")]),
         ]);
-        let before_opens = TAIL_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+        let before_opens = TAIL_OPENS.with(std::cell::Cell::get);
         let sources = vec![
             LogSource {
                 kind: "chat",
@@ -641,7 +643,7 @@ mod tests {
         assert_eq!(ids(&page), [("chat".to_string(), 3), ("chat".to_string(), 2)]);
         assert!(more);
         assert_eq!(
-            TAIL_OPENS.load(std::sync::atomic::Ordering::Relaxed),
+            TAIL_OPENS.with(std::cell::Cell::get),
             before_opens,
             "sources with newest_hint must not open files for tail timestamp probing"
         );

@@ -229,6 +229,9 @@ impl Board {
         };
         if !path.exists() || b.sweep(now()) {
             b.save();
+            if !path.exists() {
+                b.flush_save();
+            }
         }
         b
     }
@@ -251,11 +254,12 @@ impl Board {
     }
 
     fn save(&self) {
-        self.saver.save_owned(self.data.clone());
+        // Never sync_all while holding the caller's board lock on a Tokio worker thread.
+        self.saver.save_debounced(self.data.clone());
     }
 
     fn save_archive(&self, archive: &[Task]) {
-        self.archive_saver.save_owned(archive.to_vec());
+        self.archive_saver.save_debounced(archive.to_vec());
     }
 
     /// Writes any debounced tasks.json or archive save now.
@@ -1528,6 +1532,25 @@ mod tests {
         let w2 = b.drift(&ws_ask, at1 + DRIFT_REMIND + 200.0).expect("state change re-fires");
         assert!(w2.contains("shikigami scout (w1) asks"), "{w2}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn board_save_defers_disk_io_under_tokio_and_flushes_on_drop() {
+        let dir = std::env::temp_dir().join(format!("seimei-tasks-async-save-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.json");
+        {
+            let mut b = Board::open(&path, None);
+            assert!(path.exists(), "initial seed file is created on open");
+            let before = std::fs::read_to_string(&path).unwrap();
+            b.add(NewTask::new("Off-lock task", "alpha", "dev")).unwrap();
+            // Even when tasks.json is small, save_debounced must not sync inline on Tokio.
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let reloaded = Board::open(&path, None);
+        assert_eq!(reloaded.tasks().len(), 1);
+        assert_eq!(reloaded.tasks()[0].title, "Off-lock task");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
