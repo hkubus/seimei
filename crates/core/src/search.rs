@@ -86,6 +86,18 @@ fn newest_time(log: &EventLog) -> (f64, f64) {
     (newest, mtime)
 }
 
+/// Extracts the top-level `t` number cheaply so older lines can stop the reverse scan before word checks.
+fn raw_t(line: &[u8]) -> Option<f64> {
+    let at = memchr::memmem::find(line, b"\"t\":")?;
+    let rest = &line[at + 4..];
+    let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+    let mut end = start;
+    while end < rest.len() && (rest[end].is_ascii_digit() || matches!(rest[end], b'.' | b'-' | b'+' | b'e' | b'E')) {
+        end += 1;
+    }
+    std::str::from_utf8(&rest[start..end]).ok()?.parse().ok()
+}
+
 /// ASCII case-insensitive substring check on raw bytes without allocating.
 fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
     let n = needle_lower.len();
@@ -172,15 +184,28 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
         })
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
-    for (s_idx, newest, _) in order {
+    for (s_idx, _, _) in order {
         let src = &sources[s_idx];
-        if floor_t.is_some_and(|ft| newest < ft) {
-            // Skipped logs can still hold older hits past the page.
-            more = true;
-            continue;
-        }
-        let mut stopped = false;
         src.log.for_each_line_rev(|line| {
+            if let Some(ft) = floor_t
+                && raw_t(line).is_some_and(|t| t < ft)
+            {
+                // One line below the page floor ends the reverse scan; only a real hit sets more.
+                let candidate = raw_words.is_empty()
+                    || memchr::memmem::find(line, b"\\u").is_some()
+                    || raw_words.iter().all(|w| contains_ascii_ci(line, w));
+                if candidate
+                    && let Ok(row) = serde_json::from_slice::<SearchRow>(line)
+                    && !before.is_some_and(|b| row.t >= b)
+                    && let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str()))
+                {
+                    let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
+                    if text.filter(|s| !s.is_empty()).is_some_and(|text| matches_all(&text, &words, all_ascii)) {
+                        more = true;
+                    }
+                }
+                return false;
+            }
             if !raw_words.is_empty() && memchr::memmem::find(line, b"\\u").is_none() {
                 for &w in &raw_words {
                     if !contains_ascii_ci(line, w) {
@@ -193,7 +218,12 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
                 return true;
             }
             if floor_t.is_some_and(|ft| row.t < ft) {
-                stopped = true;
+                if let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) {
+                    let text = if kind == "image" || kind == "file" { row.caption } else { row.text };
+                    if text.filter(|s| !s.is_empty()).is_some_and(|text| matches_all(&text, &words, all_ascii)) {
+                        more = true;
+                    }
+                }
                 return false;
             }
             let Some(kind) = row.kind.filter(|k| KINDS.contains(&k.as_str())) else { return true };
@@ -218,9 +248,6 @@ pub fn search_logs(sources: &[LogSource<'_>], query: &str, before: Option<f64>, 
             }
             true
         });
-        if stopped {
-            more = true;
-        }
     }
     found.sort_by(|a, b| b.t.total_cmp(&a.t));
     // A page ends after every hit with its last hit's time, so the next page (before that time) skips none and repeats none.
@@ -469,5 +496,51 @@ mod tests {
         let (page, more) = logs.search("deal", None, 2);
         assert_eq!(ids(&page), [("thread".to_string(), 1), ("worker".to_string(), 1)]);
         assert!(more);
+    }
+
+    #[test]
+    fn older_non_matching_lines_and_sources_keep_more_false() {
+        let logs = TestLogs::new(&[
+            (
+                "chat",
+                "",
+                vec![
+                    ev(1, 7.0, "user", "noise seven"),
+                    ev(2, 8.0, "user", "noise eight"),
+                    ev(3, 9.0, "user", "deal page one"),
+                    ev(4, 10.0, "user", "deal page two"),
+                ],
+            ),
+            ("worker", "w1", vec![ev(1, 5.0, "assistant", "older noise only")]),
+        ]);
+        let (page, more) = logs.search("deal", None, 2);
+        assert_eq!(ids(&page), [("chat".to_string(), 4), ("chat".to_string(), 3)]);
+        assert!(!more, "older non-matching lines and sources are not more hits");
+
+        let tool_only = TestLogs::new(&[(
+            "chat",
+            "",
+            vec![ev(1, 1.0, "tool_result", "deal old tool"), ev(2, 2.0, "user", "deal newest")],
+        )]);
+        let (page, more) = tool_only.search("deal", None, 1);
+        assert_eq!(ids(&page), [("chat".to_string(), 2)]);
+        assert!(!more, "a tool_result below the floor is not a hit");
+    }
+
+    #[test]
+    fn genuine_older_hits_set_more() {
+        let logs =
+            TestLogs::new(&[("chat", "", vec![ev(1, 1.0, "user", "deal old"), ev(2, 2.0, "user", "deal newest")])]);
+        let (page, more) = logs.search("deal", None, 1);
+        assert_eq!(ids(&page), [("chat".to_string(), 2)]);
+        assert!(more);
+
+        let older_source = TestLogs::new(&[
+            ("chat", "", vec![ev(1, 2.0, "user", "deal newest")]),
+            ("worker", "w1", vec![ev(1, 1.0, "assistant", "deal older source")]),
+        ]);
+        let (page, more) = older_source.search("deal", None, 1);
+        assert_eq!(ids(&page), [("chat".to_string(), 1)]);
+        assert!(more, "a genuine older source hit sets more");
     }
 }

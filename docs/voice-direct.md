@@ -32,7 +32,7 @@ Without `google_key_file`, or if Google fails, the call falls back to chopping c
 
 - **VAD on the server.** The client streams the microphone nonstop over the voice socket, so one VAD serves every client in `voice/vad.rs`.
 - **The end of the turn** waits for the words. At 300 ms of silence the cutter marks a pause and checks the words heard so far:
-  - **finished words** end the turn after `end_finished_ms`, 1.1 s. They end in `.`, `?` or `!`, and their last word does not lead on. Live Gemini partials without punctuation count as finished once they have at least two words and do not end on a word that leads on, and end after 700 ms at most;
+  - **finished words** end the turn after `end_finished_ms`, 1.1 s. They end in `.`, `?` or `!`, and their last word does not lead on. Live Gemini partials without punctuation count as finished once they have at least two words and do not end on a word that leads on; when `end_finished_ms` is the default they end after 700 ms;
   - **words that trail off** wait up to `end_trailing_ms`, 2 s. They end on a comma, an ellipsis or no stop. They also trail off on words such as "and", "but", "so", "like", "um", or their Russian peers;
   - **speech in the pause** goes on in the same turn. A filler such as "um" is speech, so it starts the wait again, and its words trail off.
 - **Far voices** open no turn. The call learns the user's level from the turns it sends. A turn's level is the 80th percentile of its voice frames, and the user's is the quietest of their last 5 turns.

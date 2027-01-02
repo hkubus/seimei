@@ -51,6 +51,8 @@ const AUDIBLE: i16 = 200;
 const RETRIES: u32 = 3;
 /// A microphone frame with a mean square above this (an RMS of about -36 dBFS) holds speech, for the turn timings.
 const SPEECH: f64 = 500.0 * 500.0;
+/// Default silence that ends a turn whose words sound finished.
+pub const DEFAULT_END_FINISHED_MS: u32 = 1100;
 
 /// [voice] in config.toml (docs/config.md).
 #[derive(Clone, Debug)]
@@ -188,7 +190,7 @@ impl Config {
             heygen_key_file: expand(&s("heygen_key_file", "~/.config/heygen/api_key")).into(),
             heygen_url: s("heygen_url", "https://api.heygen.com").trim_end_matches('/').to_string(),
             tts_fallback: flag("tts_fallback", true),
-            end_finished_ms: int("end_finished_ms", 1100).clamp(300, 10_000) as u32,
+            end_finished_ms: int("end_finished_ms", i64::from(DEFAULT_END_FINISHED_MS)).clamp(300, 10_000) as u32,
             end_trailing_ms: int("end_trailing_ms", 2000).clamp(300, 10_000) as u32,
             near_db: num("near_db", 15.0).clamp(3.0, 40.0),
             floor_db: num("floor_db", -60.0).clamp(-90.0, -10.0),

@@ -256,7 +256,8 @@ const LEADS_ON: &str =
     "and but so or like um uh uhm erm hmm mm because cause и а но или чтобы если потому типа ну э эм ээ мм";
 const LIVE_LEADS_ON: &str = "and but so or like um uh uhm erm hmm mm because cause и а но или чтобы если потому типа ну э эм ээ мм \
      to the a an of for in on with at by that this is are was were be been being have has had do does did \
-     can could would should will shall may might must my your our their its it we they he she i you";
+     can could would should will shall may might must my your our their its it we they he she i you \
+     в на с к по не я мы это он она они что как если но и а или для от до из за о у";
 
 fn leads_on(word: &str) -> bool {
     LEADS_ON.split(' ').any(|x| x == word)
@@ -278,6 +279,16 @@ fn live_clause_complete(words: &str) -> bool {
     let last = w.rsplit(char::is_whitespace).next().unwrap_or("");
     let last: String = last.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
     !last.is_empty() && !live_leads_on(&last) && w.split_whitespace().count() >= 2
+}
+
+fn turn_end_ms(cfg: &super::Config, live: bool, words_empty: bool, complete: bool) -> u32 {
+    if words_empty || !complete {
+        cfg.end_trailing_ms
+    } else if live && cfg.end_finished_ms == super::DEFAULT_END_FINISHED_MS {
+        700
+    } else {
+        cfg.end_finished_ms
+    }
 }
 
 /// Words that are only fillers, such as "Mm. Um.": no turn, and no barge's words.
@@ -819,15 +830,7 @@ impl Direct {
             } else {
                 finished(&words)
             };
-            if words.is_empty() {
-                cfg.end_trailing_ms
-            } else if self.turn.live.is_some() && complete {
-                cfg.end_finished_ms.min(700)
-            } else if complete {
-                cfg.end_finished_ms
-            } else {
-                cfg.end_trailing_ms
-            }
+            turn_end_ms(cfg, self.turn.live.is_some(), words.is_empty(), complete)
         };
         if self.cutter.quiet_ms() >= ms {
             self.cutter.close();
@@ -1213,7 +1216,7 @@ impl Direct {
                     let mut emit = move |by: By, pcm: Vec<u8>| {
                         let _ = chunk_done.send(Done::AudioChunk { epoch, seq, pcm, by });
                     };
-                    let res = v.tts().speak_chunked(&text, &mut emit).await;
+                    let res = v.tts().speak_chunked(&text, true, &mut emit).await;
                     let ms = t0.elapsed().as_millis() as u64;
                     match res {
                         Ok(by) => {
@@ -1230,7 +1233,7 @@ impl Direct {
                     let mut error = false;
                     match v
                         .tts()
-                        .speak_chunked(&text, |b, part| {
+                        .speak_chunked(&text, false, |b, part| {
                             by = b;
                             pcm.extend_from_slice(&part);
                         })
@@ -1243,9 +1246,12 @@ impl Direct {
                             by = By::OpenRouter;
                         }
                     }
-                    let pcm = tokio::task::spawn_blocking(move || super::speech::stretch(&pcm, speed))
-                        .await
-                        .unwrap_or_default();
+                    let pcm = tokio::task::spawn_blocking(move || {
+                        let pcm = super::speech::normalize_pcm(&pcm);
+                        super::speech::stretch(&pcm, speed)
+                    })
+                    .await
+                    .unwrap_or_default();
                     let ms = t0.elapsed().as_millis() as u64;
                     if !pcm.is_empty() {
                         let _ = done.send(Done::AudioChunk { epoch, seq, pcm, by });
@@ -1542,9 +1548,29 @@ mod tests {
         assert!(live_clause_complete("what is the weather"));
         assert!(live_clause_complete("turn off the lights"));
         assert!(!live_clause_complete("I want to"));
+        assert!(!live_clause_complete(
+            "\u{43f}\u{43e}\u{442}\u{43e}\u{43c}\u{443} \u{447}\u{442}\u{43e} \u{44d}\u{442}\u{43e}"
+        ));
+        assert!(live_clause_complete(
+            "\u{43f}\u{440}\u{43e}\u{432}\u{435}\u{440}\u{44c} \u{441}\u{431}\u{43e}\u{440}\u{43a}\u{443}"
+        ));
         assert!(!live_clause_complete("how do you handle stuff like pauses,"));
         assert!(!live_clause_complete("Wait, and."));
         assert!(!live_clause_complete("okay"));
+    }
+
+    #[test]
+    fn configured_end_finished_ms_is_honored_for_live_turns() {
+        let default = super::super::Config::from_toml(None);
+        assert_eq!(turn_end_ms(&default, true, false, true), 700);
+        assert_eq!(turn_end_ms(&default, false, false, true), default.end_finished_ms);
+        assert_eq!(turn_end_ms(&default, true, false, false), default.end_trailing_ms);
+        assert_eq!(turn_end_ms(&default, true, true, true), default.end_trailing_ms);
+        let table: toml::Table = "end_finished_ms = 1800".parse().unwrap();
+        let toml = toml::Value::Table(table);
+        let custom = super::super::Config::from_toml(Some(&toml));
+        assert_eq!(custom.end_finished_ms, 1800);
+        assert_eq!(turn_end_ms(&custom, true, false, true), 1800);
     }
 
     #[test]

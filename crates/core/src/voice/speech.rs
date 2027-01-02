@@ -171,12 +171,12 @@ impl Tts {
     /// The text as PCM16 mono at RATE, normalized for voice-call audibility, and who spoke it: Google Gemini TTS when set and not resting, then HeyGen, else OpenRouter.
     pub async fn speak(&self, text: &str) -> Result<(Vec<u8>, By), String> {
         let mut pcm = Vec::new();
-        let by = self.speak_chunked(text, |_, part| pcm.extend_from_slice(&part)).await?;
+        let by = self.speak_chunked(text, true, |_, part| pcm.extend_from_slice(&part)).await?;
         Ok((pcm, by))
     }
 
     /// Streams normalized PCM16 chunks as each provider produces them; a provider without streaming emits one chunk at the end.
-    pub async fn speak_chunked<F>(&self, text: &str, mut emit: F) -> Result<By, String>
+    pub async fn speak_chunked<F>(&self, text: &str, normalize: bool, mut emit: F) -> Result<By, String>
     where
         F: FnMut(By, Vec<u8>) + Send,
     {
@@ -185,9 +185,10 @@ impl Tts {
             if !resting {
                 match self.google(g, text).await {
                     Ok(pcm) => {
-                        let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&pcm))
-                            .await
-                            .map_err(|e| format!("tts normalize: {e}"))?;
+                        let pcm =
+                            tokio::task::spawn_blocking(move || if normalize { normalize_pcm(&pcm) } else { pcm })
+                                .await
+                                .map_err(|e| format!("tts normalize: {e}"))?;
                         emit(By::Google, pcm);
                         return Ok(By::Google);
                     }
@@ -206,7 +207,7 @@ impl Tts {
         if let Some(h) = &self.heygen {
             let resting = self.rest.lock().unwrap().is_some_and(|until| Instant::now() < until);
             if !resting {
-                match self.heygen_chunked(h, text, &mut emit).await {
+                match self.heygen_chunked(h, text, normalize, &mut emit).await {
                     Ok(by) => return Ok(by),
                     Err((e, rest, emitted)) => {
                         *self.rest.lock().unwrap() = Some(Instant::now() + rest);
@@ -228,7 +229,7 @@ impl Tts {
             }
         }
         let pcm = self.openrouter(text).await?;
-        let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&pcm))
+        let pcm = tokio::task::spawn_blocking(move || if normalize { normalize_pcm(&pcm) } else { pcm })
             .await
             .map_err(|e| format!("tts normalize: {e}"))?;
         emit(By::OpenRouter, pcm);
@@ -301,7 +302,13 @@ impl Tts {
     }
 
     /// HeyGen's streaming speech: chunks at 16 kHz play as they arrive; other rates are resampled whole.
-    async fn heygen_chunked<F>(&self, h: &HeyGen, text: &str, emit: &mut F) -> Result<By, (String, Duration, bool)>
+    async fn heygen_chunked<F>(
+        &self,
+        h: &HeyGen,
+        text: &str,
+        normalize: bool,
+        emit: &mut F,
+    ) -> Result<By, (String, Duration, bool)>
     where
         F: FnMut(By, Vec<u8>) + Send,
     {
@@ -343,6 +350,7 @@ impl Tts {
             let mut pending: Vec<u8> = Vec::new();
             let mut odd: Option<u8> = None;
             let mut emitted = false;
+            let mut gain: Option<f64> = None;
             loop {
                 let next = tokio::time::timeout(Duration::from_secs(20), r.chunk()).await;
                 let chunk = match next {
@@ -367,9 +375,15 @@ impl Tts {
                 }
                 if pending.len() >= 8192 {
                     let block = std::mem::take(&mut pending);
-                    let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&block))
-                        .await
-                        .map_err(|e| (format!("heygen: {e}"), REST_DOWN, emitted))?;
+                    let pcm = if normalize {
+                        let (pcm, next) = tokio::task::spawn_blocking(move || gain_chunk(&block, gain))
+                            .await
+                            .map_err(|e| (format!("heygen: {e}"), REST_DOWN, emitted))?;
+                        gain = next;
+                        pcm
+                    } else {
+                        block
+                    };
                     if !pcm.is_empty() {
                         emit(By::HeyGen, pcm);
                         emitted = true;
@@ -378,9 +392,14 @@ impl Tts {
             }
             if !pending.is_empty() {
                 let block = std::mem::take(&mut pending);
-                let pcm = tokio::task::spawn_blocking(move || normalize_pcm(&block))
-                    .await
-                    .map_err(|e| (format!("heygen: {e}"), REST_DOWN, emitted))?;
+                let pcm = if normalize {
+                    let (pcm, _) = tokio::task::spawn_blocking(move || gain_chunk(&block, gain))
+                        .await
+                        .map_err(|e| (format!("heygen: {e}"), REST_DOWN, emitted))?;
+                    pcm
+                } else {
+                    block
+                };
                 if !pcm.is_empty() {
                     emit(By::HeyGen, pcm);
                     emitted = true;
@@ -402,7 +421,7 @@ impl Tts {
         let pcm = tokio::task::spawn_blocking(move || {
             let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
             let out: Vec<u8> = resample(&samples, rate, RATE).iter().flat_map(|s| s.to_le_bytes()).collect();
-            normalize_pcm(&out)
+            if normalize { normalize_pcm(&out) } else { out }
         })
         .await
         .map_err(|e| (format!("heygen: {e}"), REST_DOWN, false))?;
@@ -523,12 +542,12 @@ pub fn resample(x: &[i16], from: u32, to: u32) -> Vec<i16> {
         .collect()
 }
 
-/// Normalizes 16 kHz mono PCM16 speech toward -15 dBFS active RMS with a C1 soft peak limiter.
-pub fn normalize_pcm(pcm: &[u8]) -> Vec<u8> {
+/// The gain that brings 16 kHz mono speech toward the target active RMS, or None when no frame is active.
+fn active_gain(pcm: &[u8]) -> Option<f64> {
     let samples: Vec<f64> =
         pcm.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes(*b)) / 32768.0).collect();
     if samples.is_empty() {
-        return pcm.to_vec();
+        return None;
     }
     const FRAME: usize = 320;
     let mut active_sum = 0.0;
@@ -541,10 +560,15 @@ pub fn normalize_pcm(pcm: &[u8]) -> Vec<u8> {
         }
     }
     if active_n == 0 {
-        return pcm.to_vec();
+        return None;
     }
     let active_rms = (active_sum / active_n as f64).sqrt();
-    let gain = (NORM_TARGET_RMS / active_rms).clamp(0.5, NORM_MAX_GAIN);
+    Some((NORM_TARGET_RMS / active_rms).clamp(0.5, NORM_MAX_GAIN))
+}
+
+fn apply_gain(pcm: &[u8], gain: f64) -> Vec<u8> {
+    let samples: Vec<f64> =
+        pcm.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes(*b)) / 32768.0).collect();
     samples
         .iter()
         .flat_map(|&x| {
@@ -552,6 +576,23 @@ pub fn normalize_pcm(pcm: &[u8]) -> Vec<u8> {
             ((y * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()
         })
         .collect()
+}
+
+/// Applies one locked gain across chunks; a leading quiet chunk waits for the first active one.
+fn gain_chunk(block: &[u8], locked: Option<f64>) -> (Vec<u8>, Option<f64>) {
+    let gain = locked.or_else(|| active_gain(block));
+    match gain {
+        Some(gain) => (apply_gain(block, gain), Some(gain)),
+        None => (block.to_vec(), None),
+    }
+}
+
+/// Normalizes 16 kHz mono PCM16 speech toward -15 dBFS active RMS with a C1 soft peak limiter.
+pub fn normalize_pcm(pcm: &[u8]) -> Vec<u8> {
+    match active_gain(pcm) {
+        Some(gain) => apply_gain(pcm, gain),
+        None => pcm.to_vec(),
+    }
 }
 
 fn soft_limit(x: f64) -> f64 {
@@ -978,6 +1019,35 @@ mod tests {
         let min_out = normalize_pcm(&min_samples);
         assert_eq!(min_out.len(), min_samples.len());
         assert!(peak(&min_out) <= NORM_CEIL + 0.002, "i16::MIN peak {}", peak(&min_out));
+    }
+
+    #[test]
+    fn streaming_gain_is_locked_across_chunks() {
+        let sine = |amp: f64, n: usize| -> Vec<u8> {
+            (0..n).flat_map(|i| (((i as f64 * 0.1).sin() * amp) as i16).to_le_bytes()).collect()
+        };
+        let rms = |pcm: &[u8]| -> f64 {
+            let s: Vec<f64> =
+                pcm.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+            (s.iter().map(|x| x * x).sum::<f64>() / s.len() as f64).sqrt()
+        };
+        let lead = vec![0u8; 640];
+        let (out, locked) = gain_chunk(&lead, None);
+        assert_eq!(out, lead, "leading silence does not lock a gain");
+        assert!(locked.is_none());
+
+        let first = sine(4000.0, 3200);
+        let second = sine(5500.0, 3200);
+        let (out1, locked) = gain_chunk(&first, locked);
+        let locked = locked.expect("the first active chunk locks a gain");
+        let g1 = rms(&out1) / rms(&first);
+        let (out2, locked2) = gain_chunk(&second, Some(locked));
+        assert_eq!(locked2, Some(locked));
+        let g2 = rms(&out2) / rms(&second);
+        assert!((g1 - g2).abs() < 0.005, "locked gain must stay constant: {g1} vs {g2}");
+        let independent = normalize_pcm(&second);
+        let gi = rms(&independent) / rms(&second);
+        assert!((g1 - gi).abs() > 0.05, "per-chunk normalization would pump: {g1} vs {gi}");
     }
 
     #[test]
