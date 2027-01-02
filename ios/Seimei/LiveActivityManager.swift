@@ -52,7 +52,7 @@ final class LiveActivityManager {
     ) {
         let existing = activeActivity(), prev = coordinator.lastSnapshot
         let hadPending = coordinator.hasPendingCompletion, isStale = existing?.activityState == .stale
-        let canStart = !userDismissedRun && isForeground && ActivityAuthorizationInfo().areActivitiesEnabled
+        let canStart = !userDismissedRun && isForeground && (existing != nil || ActivityAuthorizationInfo().areActivitiesEnabled)
         let effect = coordinator.sync(
             input: input, hasActiveActivity: existing != nil, canStartActivity: canStart,
             allowDeferredDismissal: allowDeferredDismissal, activityIsStale: isStale

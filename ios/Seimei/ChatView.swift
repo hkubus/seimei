@@ -732,6 +732,10 @@ func importPickedPhotos(
                     model.showToast("That photo is larger than 50 MB")
                     continue
                 }
+                let thumb = await Task.detached(priority: .utility) {
+                    Model.makeThumbnail(data)
+                }.value
+                if let thumb { model.cacheThumbnail(thumb, for: data) }
                 append(data)
             } catch {
                 model.showToast("Couldn't load that photo")
@@ -742,7 +746,7 @@ func importPickedPhotos(
 
 @MainActor
 func importAttachmentFile(
-    _ result: Result<URL, Error>, model: Model, count: () -> Int, append: @escaping (String, Data) -> Void
+    _ result: Result<URL, Error>, model: Model, count: @escaping () -> Int, append: @escaping (String, Data) -> Void
 ) {
     guard case .success(let url) = result else {
         model.showToast("Couldn't import that file")
@@ -752,25 +756,31 @@ func importAttachmentFile(
         model.showToast("At most \(maxAttachedFiles) files per message")
         return
     }
-    let ok = url.startAccessingSecurityScopedResource()
-    defer { if ok { url.stopAccessingSecurityScopedResource() } }
-    var size = 0
-    if let values = try? url.resourceValues(forKeys: [.fileSizeKey]) {
-        size = values.fileSize ?? 0
-    }
-    guard size <= maxAttachmentBytes else {
-        model.showToast("\(url.lastPathComponent) is larger than 50 MB")
-        return
-    }
-    do {
-        let data = try Data(contentsOf: url)
-        guard data.count <= maxAttachmentBytes else {
-            model.showToast("\(url.lastPathComponent) is larger than 50 MB")
+    let name = url.lastPathComponent
+    Task {
+        let ok = url.startAccessingSecurityScopedResource()
+        defer { if ok { url.stopAccessingSecurityScopedResource() } }
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let size = values.fileSize, size > maxAttachmentBytes {
+            model.showToast("\(name) is larger than 50 MB")
             return
         }
-        append(url.lastPathComponent, data)
-    } catch {
-        model.showToast("Couldn't read \(url.lastPathComponent)")
+        do {
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: url)
+            }.value
+            guard count() < maxAttachedFiles else {
+                model.showToast("At most \(maxAttachedFiles) files per message")
+                return
+            }
+            guard data.count <= maxAttachmentBytes else {
+                model.showToast("\(name) is larger than 50 MB")
+                return
+            }
+            append(name, data)
+        } catch {
+            model.showToast("Couldn't read \(name)")
+        }
     }
 }
 
@@ -961,7 +971,7 @@ private struct LiveStreamsSection: View {
             if !activeStreams.isEmpty {
                 ForEach(activeStreams) { stream in
                     VStack(alignment: .leading, spacing: 6) {
-                        MarkdownView(text: stream.text, live: true)
+                        MarkdownView(text: stream.text, live: true, streamKey: stream.id)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .id("live-stream-\(stream.id)")
@@ -1371,7 +1381,7 @@ struct ChatRowView: View {
     @State private var secretInput = ""
     @State private var secretRevealed = false
     @State private var secretError: String?
-    @State private var now = Date()
+    @State private var approvalTimedOut = false
 
     private var userBubbleShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
@@ -2147,7 +2157,7 @@ struct ChatRowView: View {
     ) -> some View {
         let settled = outcome != nil
         let busy = model.decidingAids.contains(aid)
-        let expired = !settled && approvalExpired(expires: expires, now: now.timeIntervalSince1970)
+        let expired = !settled && (approvalTimedOut || approvalExpired(expires: expires, now: Date().timeIntervalSince1970))
         let actor = (who.isEmpty || who == "seimei") ? model.brand : who
         let isQuestion = action == "question"
 
@@ -2163,8 +2173,9 @@ struct ChatRowView: View {
 
         VStack(alignment: .leading, spacing: 10) {
             // A card of a swarm member wears the swarm's badge: the event's own tag (approvals.rs), or the worker row.
-            let badgeTitle = !swarmTitle.isEmpty ? swarmTitle : (model.workers.first(where: { $0.id == worker })?.swarmTitle ?? "")
-            let badgeId = !swarmId.isEmpty ? swarmId : (model.workers.first(where: { $0.id == worker })?.swarmId ?? "")
+            let badgeWorker = worker.isEmpty ? nil : model.workers.first(where: { $0.id == worker })
+            let badgeTitle = !swarmTitle.isEmpty ? swarmTitle : (badgeWorker?.swarmTitle ?? "")
+            let badgeId = !swarmId.isEmpty ? swarmId : (badgeWorker?.swarmId ?? "")
             if !badgeTitle.isEmpty && !badgeId.isEmpty {
                 swarmBadge(title: badgeTitle, swarmId: badgeId)
             }
@@ -2279,13 +2290,17 @@ struct ChatRowView: View {
         )
         .opacity(busy ? 0.65 : 1.0)
         .animation(Motion.snappy, value: settled)
-        .task {
-            // Tick once a second so an open card disables its actions the moment it expires.
+        .task(id: "\(settled)|\(expires)") {
+            approvalTimedOut = false
             guard !settled, expires > 0 else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                now = Date()
+            let remaining = expires - Date().timeIntervalSince1970
+            if remaining <= 0 {
+                approvalTimedOut = true
+                return
             }
+            try? await Task.sleep(for: .seconds(remaining))
+            guard !Task.isCancelled else { return }
+            approvalTimedOut = true
         }
     }
 

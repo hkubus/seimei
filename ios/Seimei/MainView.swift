@@ -289,7 +289,7 @@ struct MainView: View {
     private var updateBannerDetail: String {
         let proto = model.serverBuild.clientProtocol.map { "v\($0)" } ?? ""
         let commit = model.serverBuild.buildCommit.map { " (\($0))" } ?? ""
-        let prefix = proto.isEmpty ? "Rebuild in Xcode" : "Server \(proto)\(commit) · app v\(AppInfo.clientProtocol) - rebuild in Xcode"
+        let prefix = proto.isEmpty ? "Rebuild in Xcode" : "Server \(proto)\(commit) \u{00B7} app v\(AppInfo.clientProtocol) - rebuild in Xcode"
         return prefix
     }
 

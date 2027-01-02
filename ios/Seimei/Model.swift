@@ -1,5 +1,6 @@
 import BackgroundTasks
 import Foundation
+import ImageIO
 import LocalAuthentication
 import Network
 import Observation
@@ -45,7 +46,7 @@ enum DetailRoute: Hashable {
 }
 
 /// Cached conversation state for Main or a background project thread.
-private struct ConversationCache {
+private final class ConversationCache {
     var rawEvents: [[String: Any]] = []
     var seenEventIds: Set<Int64> = []
     var lastEventId: Int64 = 0
@@ -305,7 +306,6 @@ final class Model {
     private(set) var detailKind: String?
     private(set) var detailId: String?
     private(set) var detailItems: [ChatItem] = []
-    private(set) var detailLive: String = ""
     private(set) var detailLoadGeneration = 0
     private(set) var detailPending: [PendingMessage] = []
     private(set) var detailLoading = false
@@ -411,6 +411,10 @@ final class Model {
     @ObservationIgnored private var detailGapAt: Int64 = 0
     @ObservationIgnored private var detailSessionNext: Int64?
     @ObservationIgnored private var detailSessionId: String?
+    @ObservationIgnored private var publishedChatLogId: ObjectIdentifier?
+    @ObservationIgnored private var publishedChatRevision: UInt64 = 0
+    @ObservationIgnored private var publishedTrajLogId: ObjectIdentifier?
+    @ObservationIgnored private var publishedTrajRevision: UInt64 = 0
 
     private init() {
         let defaults = UserDefaults.standard
@@ -984,7 +988,6 @@ final class Model {
         detailKind = nil
         detailId = nil
         detailItems = []
-        detailLive = ""
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
@@ -1266,10 +1269,18 @@ final class Model {
     }
 
     private func publishLogs() {
-        let nextChat = chatLog.items
-        if chatItems != nextChat { chatItems = nextChat }
-        let nextTraj = trajLog.items
-        if trajectoryItems != nextTraj { trajectoryItems = nextTraj }
+        let chatId = ObjectIdentifier(chatLog)
+        if publishedChatLogId != chatId || publishedChatRevision != chatLog.revision {
+            publishedChatLogId = chatId
+            publishedChatRevision = chatLog.revision
+            chatItems = chatLog.items
+        }
+        let trajId = ObjectIdentifier(trajLog)
+        if publishedTrajLogId != trajId || publishedTrajRevision != trajLog.revision {
+            publishedTrajLogId = trajId
+            publishedTrajRevision = trajLog.revision
+            trajectoryItems = trajLog.items
+        }
         let nextWaiting = chatLog.waitingApprovals
         if waitingApprovals != nextWaiting { waitingApprovals = nextWaiting }
         syncLiveActivity()
@@ -1381,7 +1392,7 @@ final class Model {
         rawEvents.insert(ev, at: idx)
     }
 
-    private func applyStoredEventToCache(_ ev: [String: Any], cache: inout ConversationCache, advanceCursor: Bool) {
+    private func applyStoredEventToCache(_ ev: [String: Any], cache: ConversationCache, advanceCursor: Bool) {
         let type = jsonStr(ev, "type")
         let id = jsonInt64(ev, "id")
         if advanceCursor {
@@ -1429,7 +1440,7 @@ final class Model {
         cache.waitingApprovals = cache.chatLog.waitingApprovals
     }
 
-    private func applyStateToCache(_ st: [String: Any], cache: inout ConversationCache) {
+    private func applyStateToCache(_ st: [String: Any], cache: ConversationCache) {
         let wasBusy = cache.dispatcherBusy
         cache.dispatcherConnected = (st["connected"] as? Bool) ?? false
         cache.dispatcherBusy = (st["busy"] as? Bool) ?? false
@@ -1450,7 +1461,7 @@ final class Model {
         }
     }
 
-    private func applyDeltaToCache(_ ev: [String: Any], cache: inout ConversationCache) {
+    private func applyDeltaToCache(_ ev: [String: Any], cache: ConversationCache) {
         let rawStream = jsonStr(ev, "stream")
         let streamKey = rawStream.isEmpty ? "main" : rawStream
         guard streamKey == "main" else { return }
@@ -1490,12 +1501,11 @@ final class Model {
     private func applyImmediateSendEvent(_ ev: [String: Any], threadId: String?) {
         if activeThreadId != threadId {
             if let tid = threadId {
-                if var cache = threadCaches[tid] {
-                    applyStoredEventToCache(ev, cache: &cache, advanceCursor: false)
-                    threadCaches[tid] = cache
+                if let cache = threadCaches[tid] {
+                    applyStoredEventToCache(ev, cache: cache, advanceCursor: false)
                 }
             } else {
-                applyStoredEventToCache(ev, cache: &mainCache, advanceCursor: false)
+                applyStoredEventToCache(ev, cache: mainCache, advanceCursor: false)
             }
             return
         }
@@ -1582,7 +1592,7 @@ final class Model {
                 if (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
                     unreadChat += 1
                 }
-                applyStoredEventToCache(ev, cache: &mainCache, advanceCursor: true)
+                applyStoredEventToCache(ev, cache: mainCache, advanceCursor: true)
             }
             return
         }
@@ -1592,7 +1602,7 @@ final class Model {
                 applyState(ev)
             } else {
                 applyServerBuild(ev)
-                applyStateToCache(ev, cache: &mainCache)
+                applyStateToCache(ev, cache: mainCache)
             }
         case "t_state":
             let tid = jsonStr(ev, "thread")
@@ -1600,15 +1610,14 @@ final class Model {
             let st = (ev["state"] as? [String: Any]) ?? ev
             if activeThreadId == tid {
                 applyState(st)
-            } else if var cache = threadCaches[tid] {
-                applyStateToCache(st, cache: &cache)
-                threadCaches[tid] = cache
+            } else if let cache = threadCaches[tid] {
+                applyStateToCache(st, cache: cache)
             }
         case "delta":
             if activeThreadId == nil {
                 enqueueActiveDelta(ev)
             } else {
-                applyDeltaToCache(ev, cache: &mainCache)
+                applyDeltaToCache(ev, cache: mainCache)
             }
         case "workers":
             if let list = ev["list"] as? [[String: Any]] {
@@ -1636,7 +1645,7 @@ final class Model {
                     }
                     return
                 }
-                if var cache = threadCaches[wid] {
+                if let cache = threadCaches[wid] {
                     if inner["id"] != nil {
                         if jsonStr(inner, "type") == "approval_done" {
                             let aid = jsonStr(inner, "aid")
@@ -1645,8 +1654,7 @@ final class Model {
                                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
                             }
                         }
-                        applyStoredEventToCache(inner, cache: &cache, advanceCursor: true)
-                        threadCaches[wid] = cache
+                        applyStoredEventToCache(inner, cache: cache, advanceCursor: true)
                     }
                     return
                 }
@@ -1656,12 +1664,8 @@ final class Model {
             let wid = jsonStr(ev, "worker")
             if activeThreadId == wid {
                 enqueueActiveDelta(ev)
-            } else if var cache = threadCaches[wid] {
-                applyDeltaToCache(ev, cache: &cache)
-                threadCaches[wid] = cache
-            } else if detailKind == "worker", let openId = detailId, wid == openId {
-                let delta = jsonStr(ev, "text")
-                if !delta.isEmpty { detailLive += delta }
+            } else if let cache = threadCaches[wid] {
+                applyDeltaToCache(ev, cache: cache)
             }
         case "s":
             if detailKind == "session", let pidStr = detailId, jsonStr(ev, "pid") == pidStr || "\(jsonInt64(ev, "pid"))" == pidStr {
@@ -1697,25 +1701,37 @@ final class Model {
         }
     }
 
+    nonisolated static func thumbnailCacheKey(_ data: Data) -> String {
+        let head = data.prefix(16).base64EncodedString()
+        return "\(data.count):\(head)"
+    }
+
+    /// Downsamples with ImageIO so full-resolution photos are never decoded into memory.
+    nonisolated static func makeThumbnail(_ data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 160,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    func cacheThumbnail(_ thumb: UIImage, for data: Data) {
+        thumbCache.setObject(thumb, forKey: Self.thumbnailCacheKey(data) as NSString)
+    }
+
     /// Returns a cached downsampled thumbnail for local photo attachment Data so SwiftUI body never decodes multi-MB JPEGs repeatedly.
     func thumbnailImage(for data: Data) -> UIImage? {
-        let head = data.prefix(16).base64EncodedString()
-        let key = "\(data.count):\(head)" as NSString
+        let key = Self.thumbnailCacheKey(data) as NSString
         if let cached = thumbCache.object(forKey: key) {
             return cached
         }
-        guard let full = UIImage(data: data) else { return nil }
-        let maxSide: CGFloat = 160
-        let scale = min(1.0, maxSide / max(full.size.width, full.size.height, 1))
-        let thumb: UIImage
-        if scale < 1.0 {
-            let sz = CGSize(width: (full.size.width * scale).rounded(), height: (full.size.height * scale).rounded())
-            thumb = UIGraphicsImageRenderer(size: sz).image { _ in
-                full.draw(in: CGRect(origin: .zero, size: sz))
-            }
-        } else {
-            thumb = full
-        }
+        guard let thumb = Self.makeThumbnail(data) else { return nil }
         thumbCache.setObject(thumb, forKey: key)
         return thumb
     }
@@ -1735,7 +1751,7 @@ final class Model {
             return nil
         }
         let img = await Task.detached(priority: .utility) {
-            UIImage(data: data)
+            UIImage(data: data)?.preparingForDisplay()
         }.value
         guard let img else { return nil }
         let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
@@ -1806,7 +1822,7 @@ final class Model {
     private func parkActiveConversation() {
         flushDraftSave()
         flushPendingDeltas()
-        var snap = ConversationCache()
+        let snap = ConversationCache()
         snap.rawEvents = rawEvents
         snap.seenEventIds = seenEventIds
         snap.lastEventId = lastEventId
@@ -1865,6 +1881,10 @@ final class Model {
             trajLog = next.trajLog
             chatItems = next.chatItems
             trajectoryItems = next.trajectoryItems
+            publishedChatLogId = ObjectIdentifier(chatLog)
+            publishedChatRevision = chatLog.revision
+            publishedTrajLogId = ObjectIdentifier(trajLog)
+            publishedTrajRevision = trajLog.revision
             waitingApprovals = next.waitingApprovals
             pendingMessages = next.pendingMessages
             liveStreams = next.liveStreams
@@ -2038,7 +2058,6 @@ final class Model {
         detailKind = kind
         detailId = id
         detailItems = []
-        detailLive = ""
         detailPending = []
         detailRawEvents = []
         detailLastEventId = 0
@@ -2070,7 +2089,6 @@ final class Model {
         detailKind = nil
         detailId = nil
         detailItems = []
-        detailLive = ""
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
@@ -2562,7 +2580,6 @@ final class Model {
 
     private func applyDetailEvents(_ evs: [[String: Any]], reset: Bool) {
         if reset {
-            if !detailLive.isEmpty { detailLive = "" }
             detailRawEvents = evs
             detailIndexById = [:]
             detailLastEventId = 0
@@ -2606,12 +2623,6 @@ final class Model {
             }
         }
         guard !fresh.isEmpty || replaced else { return }
-        if fresh.contains(where: {
-            let ty = jsonStr($0, "type")
-            return ty == "assistant" || ty == "tool" || ty == "update" || ty == "system" || ty == "approval"
-        }) && !detailLive.isEmpty {
-            detailLive = ""
-        }
         if outOfOrder {
             detailRawEvents.sort { jsonInt64($0, "id") < jsonInt64($1, "id") }
             detailIndexById = [:]
@@ -2830,10 +2841,9 @@ final class Model {
                         pendingMessages[idx].failed = true
                     }
                 } else if let tid = threadId {
-                    if var cache = threadCaches[tid],
+                    if let cache = threadCaches[tid],
                        let idx = cache.pendingMessages.firstIndex(where: { $0.id == pending.id }) {
                         cache.pendingMessages[idx].failed = true
-                        threadCaches[tid] = cache
                     }
                 } else if let idx = mainCache.pendingMessages.firstIndex(where: { $0.id == pending.id }) {
                     mainCache.pendingMessages[idx].failed = true
@@ -3050,8 +3060,8 @@ final class Model {
     // MARK: - Live Activity, Deep Links & Background Refresh
 
     private var hasActiveWork: Bool {
-        let mainBusy = activeThreadId == nil ? (dispatcherBusy || waitingApprovals > 0) : (mainCache.dispatcherBusy || mainCache.waitingApprovals > 0)
-        if mainBusy || dispatcherBusy || waitingApprovals > 0 { return true }
+        let mainBusy = activeThreadId == nil ? dispatcherBusy : mainCache.dispatcherBusy
+        if mainBusy || dispatcherBusy { return true }
         if workers.contains(where: { !$0.archived && $0.isActive }) { return true }
         if sessions.contains(where: { !$0.archived && ($0.uiState == "work" || $0.uiState == "ask") }) { return true }
         if threads.contains(where: { !$0.archived && $0.busy }) { return true }
@@ -3114,7 +3124,7 @@ final class Model {
             sessions: sessions,
             threads: threads,
             tasks: tasks,
-            pendingApprovals: PendingApprovalInfo.fromChatItems(mItems, brand: brand),
+            pendingApprovals: mWaiting > 0 ? PendingApprovalInfo.fromChatItems(mItems, brand: brand) : [],
             pendingApprovalCount: mWaiting,
             chatToolDetail: LiveActivityInput.extractChatDetail(from: mItems),
             chatError: LiveActivityInput.extractChatError(from: mItems),
@@ -3151,8 +3161,10 @@ final class Model {
             if backgroundSyncTask == nil {
                 startBackgroundSync()
             }
-        } else {
+        } else if currentScenePhase == .inactive {
             backgroundKeepAlive.start()
+        } else if backgroundKeepAlive.isActive {
+            backgroundKeepAlive.stop()
         }
     }
 
@@ -3196,6 +3208,9 @@ final class Model {
         if streamTask == nil || (online && streamClock.age > 45) {
             startStream()
         }
+        if online && streamClock.age <= 25 {
+            return
+        }
         let currentApi = api
         async let summaryResp = try? currentApi.get("api/history?limit=0")
         async let tasksResp = try? currentApi.get("api/tasks")
@@ -3211,7 +3226,7 @@ final class Model {
                     applyState(st)
                 } else {
                     applyServerBuild(st)
-                    applyStateToCache(st, cache: &mainCache)
+                    applyStateToCache(st, cache: mainCache)
                 }
             }
             if let ws = r["workers"] as? [[String: Any]] {
