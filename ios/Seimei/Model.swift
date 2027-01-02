@@ -496,7 +496,7 @@ final class Model {
     }()
     @ObservationIgnored private let imageCache = NSCache<NSString, UIImage>()
     @ObservationIgnored private let thumbCache = NSCache<NSString, UIImage>()
-    @ObservationIgnored private var inFlightImages: [String: Task<UIImage?, Never>] = [:]
+    @ObservationIgnored private var inFlightImages: [String: (id: UUID, task: Task<UIImage?, Never>)] = [:]
     @ObservationIgnored private let mediaDiskCache = MediaDiskCache()
     @ObservationIgnored private let chatDiskCache = ChatDiskCache()
     @ObservationIgnored private var diskCacheEpoch: UInt64 = 0
@@ -522,7 +522,7 @@ final class Model {
     @ObservationIgnored private var sendGraceTask: Task<Void, Never>?
     @ObservationIgnored private var sendGraceActive = false
     @ObservationIgnored private var awayGraceTask: Task<Void, Never>?
-    @ObservationIgnored private var seenTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var seenTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var sessionPollTask: Task<Void, Never>?
     @ObservationIgnored private var sessionRefreshTask: Task<Void, Never>?
@@ -1122,7 +1122,7 @@ final class Model {
             liveActivity.endImmediately()
             imageCache.removeAllObjects()
             thumbCache.removeAllObjects()
-            for (_, task) in inFlightImages { task.cancel() }
+            for (_, entry) in inFlightImages { entry.task.cancel() }
             inFlightImages.removeAll()
             MarkdownParser.clearInlineMathCache()
             diskCacheEpoch &+= 1
@@ -1254,7 +1254,7 @@ final class Model {
         searchedQuery = ""
         imageCache.removeAllObjects()
         thumbCache.removeAllObjects()
-        for (_, task) in inFlightImages { task.cancel() }
+        for (_, entry) in inFlightImages { entry.task.cancel() }
         inFlightImages.removeAll()
         MarkdownParser.clearInlineMathCache()
         diskCacheEpoch &+= 1
@@ -2178,16 +2178,19 @@ final class Model {
             return hit
         }
         if let existing = inFlightImages[key] {
-            return await existing.value
+            return await existing.task.value
         }
         let targetMaxPx = max(64, maxPixelSize ?? (thumb ? 1080 : 2048))
         let currentServer = server
         let currentApi = api
         let diskCache = mediaDiskCache
         let epoch = diskCacheEpoch
+        let reqId = UUID()
         let task = Task<UIImage?, Never> { [weak self] in
             defer {
-                self?.inFlightImages.removeValue(forKey: key)
+                if let self, self.inFlightImages[key]?.id == reqId {
+                    self.inFlightImages.removeValue(forKey: key)
+                }
             }
             if let diskURL = await diskCache.existingURL(server: currentServer, path: path, epoch: epoch) {
                 let decoded = await Task.detached(priority: .utility) {
@@ -2221,7 +2224,7 @@ final class Model {
             }
             return img
         }
-        inFlightImages[key] = task
+        inFlightImages[key] = (reqId, task)
         return await task.value
     }
 
@@ -2632,7 +2635,7 @@ final class Model {
         detailGen += 1
         sessionPollTask?.cancel()
         sessionPollTask = nil
-        seenTasks[id]?.cancel()
+        seenTasks[id]?.task.cancel()
         seenTasks[id] = nil
         detailKind = nil
         detailId = nil
@@ -3061,13 +3064,19 @@ final class Model {
     /// One pending seen POST per thread: switching threads must not cancel another thread's mark.
     private func scheduleMarkThreadSeen(id: String, last: Int64) {
         guard last > 0 else { return }
-        seenTasks[id]?.cancel()
-        seenTasks[id] = Task { [weak self] in
-            defer { self?.seenTasks.removeValue(forKey: id) }
+        seenTasks[id]?.task.cancel()
+        let reqId = UUID()
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.seenTasks[id]?.id == reqId {
+                    self.seenTasks.removeValue(forKey: id)
+                }
+            }
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard let self, !Task.isCancelled else { return }
             _ = try? await self.api.post("api/threads/\(Api.escape(id))/seen", ["last": last])
         }
+        seenTasks[id] = (reqId, task)
     }
 
     private func upsertThread(_ row: ThreadInfo) {
